@@ -4,6 +4,20 @@
 
 > 全部数据只在本机读取与展示：采集脚本只读各 Agent 的本地会话文件，页面由 `127.0.0.1` 本地服务提供，不上传任何数据。
 
+## 截图
+
+会话概览（全部 Agent 汇总 / 单个 Agent 视图，示例数据中的会话标题已打码）：
+
+![会话概览](docs/screenshots/overview.png)
+
+桌面窗口（每日 Token 与模型消耗，WebView2 独立窗口）：
+
+![桌面窗口](docs/screenshots/desktop.png)
+
+调用明细（逐轮提问、每步模型耗时、TTFT、缓存命中，示例数据中的提问内容已打码）：
+
+![调用明细](docs/screenshots/detail.png)
+
 ## 已适配的数据来源
 
 | 来源 | 数据位置（示例） | Token 口径 |
@@ -33,21 +47,43 @@
 ## 目录结构
 
 ```
-skill/                 技能包（WorkBuddy / 豆包工作 / 任意支持 SKILL.md 的 Agent 可直接安装）
-  SKILL.md             技能说明（触发词、启动方式、数据口径）
-  collect.mjs          采集器：多来源适配器 + 增量缓存 + --watch 实时模式
-  server.mjs           本地 HTTP 服务：静态托管 + 启动/守护实时采集器 + ETag/304
-  home.html / home.js  看板前端（单页，无外部依赖）
-  _icon.png            技能图标
-desktop/               独立桌面程序（Windows）
-  install.vbs          安装脚本：在桌面/开始菜单创建带图标的快捷方式
-  open-monitor.vbs     启动器：优先拉起桌面窗口，否则回退到本地服务 + 默认浏览器
-  start-server.vbs     只启动本地服务
-  app/usage_app.py     pywebview / WebView2 桌面窗口（加载动画 + 单实例）
-  app/icon.ico         程序图标
+setup.bat / install.ps1 一键安装（Windows）：检查 Node → 复制 skill 到宿主技能目录 → 首次采集 → 自检 → 建桌面快捷方式
+requirements.txt        桌面窗口的可选依赖（pywebview）
+LICENSE                 MIT
+docs/screenshots/       界面截图（会话概览 / 桌面窗口 / 调用明细）
+skill/                  技能包（WorkBuddy / 豆包工作 / 任意支持 SKILL.md 的 Agent 可直接安装）
+  SKILL.md              技能说明（触发词、启动方式、数据口径）
+  collect.mjs           采集器：多来源适配器 + 增量缓存 + --watch 实时模式
+  server.mjs            本地 HTTP 服务：静态托管 + 启动/守护实时采集器 + ETag/304
+  selfcheck.mjs         自检：Node 版本、各来源检测结果、快照与本地服务状态
+  home.html / home.js   看板前端（单页，无外部依赖）
+  _icon.png             技能图标
+desktop/                独立桌面程序（Windows，可选）
+  install.vbs           快捷方式安装脚本：在桌面/开始菜单创建带图标的快捷方式
+  open-monitor.vbs      启动器：有 Python+pywebview 用桌面窗口，否则回退本地服务 + 默认浏览器；缺 Node 弹窗提示
+  start-server.vbs      只启动本地服务
+  app/usage_app.py      pywebview / WebView2 桌面窗口（加载动画 + 单实例）
+  app/icon.ico          程序图标
 ```
 
 ## 快速开始
+
+### 方式零：一键安装（Windows，推荐）
+
+```powershell
+# 双击 setup.bat，或：
+powershell -ExecutionPolicy Bypass -File install.ps1
+```
+
+脚本会依次完成：检查 Node.js ≥ 22 → 把 `skill/` 复制到检测到的宿主技能目录（WorkBuddy / 豆包工作，没有则跳过）→ 首次采集 → 自检 → 在桌面创建「用量监控」快捷方式。
+
+可选参数：`-SkillDest <目录>` 指定 skill 安装位置、`-NoCopy` / `-NoShortcut` / `-NoCollect` 跳过对应步骤。
+
+启动器 `open-monitor.vbs` 会自动选可用的运行方式：
+
+1. 装了 Python 且 `pip install -r requirements.txt`（pywebview）→ 打开独立桌面窗口；
+2. 否则只要有 Node.js 22+ → 启动本地服务并用默认浏览器打开（**零 Python 依赖**）；
+3. 都没有 → 弹窗提示安装 Node.js。
 
 ### 方式一：作为技能包安装
 
@@ -66,11 +102,21 @@ node skill/server.mjs       # 启动服务，默认 http://127.0.0.1:51873/
 
 `server.mjs` 会自动在后台拉起 `collect.mjs --watch` 做实时采集；如只想跑静态服务可设环境变量 `USAGE_NO_AUTO_COLLECT=1`。
 
-### 方式三：Windows 桌面窗口
+### 方式三：Windows 桌面窗口（可选）
 
-1. 准备 Python（含 `pywebview`、WebView2 运行时）与 Node.js；
-2. 运行 `desktop/install.vbs` 在桌面生成「用量监控」快捷方式；
+桌面窗口只是锦上添花，不是必需：没有 Python 时启动器会自动回退到浏览器方式。
+
+1. 准备 Node.js 22+ 与 Python 3.9+，执行 `pip install -r requirements.txt`（pywebview）；
+2. 运行 `desktop/install.vbs`（或由 `setup.bat` 自动完成）在桌面生成「用量监控」快捷方式；
 3. 双击快捷方式即可打开独立窗口（单实例，已启动时会前置已有窗口）。
+
+### 自检
+
+```powershell
+node skill/selfcheck.mjs
+```
+
+会输出 Node 版本是否达标、10 个已适配来源各自识别到多少会话 / Token、快照是否生成、本地服务是否在线；必选项失败时退出码非 0。
 
 ## 环境变量
 
