@@ -4,6 +4,13 @@
 
 > 全部数据只在本机读取与展示：采集脚本只读各 Agent 的本地会话文件，页面由 `127.0.0.1` 本地服务提供，不上传任何数据。
 
+## 下载安装（不想 clone 的话）
+
+- 直接下载最新压缩包：[agent-usage-monitor-v1.0.4.zip](https://github.com/zxc2161687/agent-usage-monitor/releases/download/v1.0.4/agent-usage-monitor-v1.0.4.zip)
+- 全部版本：[Releases](https://github.com/zxc2161687/agent-usage-monitor/releases/latest)
+
+解压后双击 `setup.bat` 即可（需要 Node.js 22+；桌面窗口为可选）。
+
 ## 截图
 
 会话概览（全部 Agent 汇总 / 单个 Agent 视图，示例数据中的会话标题已打码）：
