@@ -290,7 +290,7 @@
       <div class="modal-actions" id="gwActions"></div>
     </div>
   </div>
-  <script src="./home.js?v=20261230d"></script>
+  <script src="./home.js?v=20261230e"></script>
   <script>
 (function(){
   var btn=document.getElementById("gwBtn"),mask=document.getElementById("gwModal"),title=document.getElementById("gwTitle"),body=document.getElementById("gwBody"),actions=document.getElementById("gwActions");
@@ -298,7 +298,8 @@
   var state={running:false,port:7901},busy=false,msg="",msgErr=false;
   function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
   async function api(path,method){
-    var r=await fetch("./api/gateway/"+path,{method:method||"GET",cache:"no-store"});
+    var url=path.indexOf("proxy/")===0?("./api/"+path):("./api/gateway/"+path);
+    var r=await fetch(url,{method:method||"GET",cache:"no-store"});
     var j={};try{j=await r.json()}catch(e){}
     if(!r.ok)throw new Error(j.error||("HTTP "+r.status));
     return j;
@@ -323,12 +324,14 @@
       }else{
         title.textContent="本地流式计时网关 · 运行中";
         var pr=state.proxy||{},pOn=!!pr.pointsToGateway,pDesc=pOn?'已接管系统代理':pr.enabled?'当前系统代理已开启（'+esc(pr.proxyServer||'未知')+'）':'当前系统代理未开启';
+        var up=state.upstreamProxy||'';
         body.innerHTML='<div class="gw-status">● 运行中 <span class="muted" style="font-weight:400">端口 '+state.port+(state.pid?" · PID "+state.pid:"")+'</span></div>'+
+          (up?'<div class="muted" style="margin-top:6px">已串联本机已有代理：<code>'+esc(up)+'</code>（国外网站和计时互不影响）</div>':'')+
           '<div style="margin-top:14px"><b style="color:var(--text)">方式 B · 一键接管系统代理（小白推荐）</b>'+
           '<div class="gw-line" style="margin-top:6px"><span class="gw-status'+(pOn?'':' off')+'">'+(pOn?'● ':'○ ')+pDesc+'</span></div>'+
           '<div class="gw-line"><button class="btn primary" type="button" data-gw-act="enable-b"'+(busy?" disabled":"")+'>'+(pOn?"重新配置方式 B":"一键配置方式 B")+'</button>'+
           (pOn||pr.backupExists?'<button class="btn" type="button" data-gw-act="restore-proxy"'+(busy?" disabled":"")+'>恢复原系统代理</button>':'')+'</div>'+
-          '<div class="muted" style="margin-top:4px">一键配置 = 自动信任证书 + 接管系统代理（仅对 LLM/豆包等目标域名计时，其他网站透传不记录）；之后正常使用要监测的 App 即可。停止网关或关闭监控时会自动恢复原代理。</div></div>'+
+          '<div class="muted" style="margin-top:4px">一键配置 = 自动信任证书 + 接管系统代理；检测到 Clash/v2rayN 等已有代理时会自动串联，国外网站继续走原代理，用量监控只记录 LLM 请求。停止网关或关闭监控时会自动恢复原代理。</div></div>'+
           '<div style="margin-top:14px"><b style="color:var(--text)">方式 A · 单个 Agent 改 Base URL（不用系统代理）</b><div class="muted" style="margin:4px 0 6px">适合支持自定义接口地址的 Agent，把 Base URL 换成下面地址：</div>'+
           '<div class="gw-line"><span class="gw-code">http://127.0.0.1:7901/https://api.deepseek.com</span><button class="gw-copy" type="button" data-gw-copy="http://127.0.0.1:7901/https://api.deepseek.com">复制</button></div>'+
           '<div class="gw-line"><span class="gw-code">http://127.0.0.1:7901/https://api.openai.com</span><button class="gw-copy" type="button" data-gw-copy="http://127.0.0.1:7901/https://api.openai.com">复制</button></div>'+
@@ -362,7 +365,7 @@
     if(act==="start"){msg="正在启动网关…";render();try{await api("start","POST");state=await api("status");msg="网关已启动，可复制下方地址到 Agent 使用。";if(!state.running){msg="启动失败：网关未响应";msgErr=true}}catch(err){msg="启动失败："+err.message;msgErr=true}}
     else if(act==="stop"){msg="正在停止网关…";render();try{await api("stop","POST");await refresh(false);msg="网关已停止。";if(state.running){msg="停止失败：进程仍在运行";msgErr=true}}catch(err){msg="停止失败："+err.message;msgErr=true}}
     else if(act==="trust"){msg="正在打开 Windows 证书信任确认弹窗，请在弹出的安全警告里点「是」…";render();try{await api("trust-ca","POST");msg="网关证书已加入当前用户信任列表。";msgErr=false}catch(err){msg="信任证书失败："+err.message;msgErr=true}}
-    else if(act==="enable-b"){msg="第 1 步：正在打开证书信任确认，请在 Windows 安全警告里点「是」…";render();try{await api("trust-ca","POST");msg="第 2 步：正在接管系统代理…";render();await api("proxy/enable","POST");await refresh(false);msg="已配置完成：证书已信任、系统代理已接管（仅对 LLM/豆包等目标域名计时，其他网站透传不影响）。现在正常使用要监测的 App，请求会出现在「控制中心 → 本地流式计时网关」里。";msgErr=!state.proxy||!state.proxy.pointsToGateway}catch(err){msg="配置方式 B 失败："+err.message;msgErr=true}}
+    else if(act==="enable-b"){msg="第 1 步：正在打开证书信任确认，请在 Windows 安全警告里点「是」…";render();try{await api("trust-ca","POST");msg="第 2 步：正在检测已有代理并接管系统代理…";render();var er=await api("proxy/enable","POST");await refresh(false);msg="已配置完成：证书已信任、系统代理已接管"+(er.upstreamProxy?"，并已串联已有代理 "+er.upstreamProxy+"（国外网站不受影响）":"")+"。其他网站不记录；现在正常使用要监测的 App，请求会出现在「控制中心 → 本地流式计时网关」里。";msgErr=!state.proxy||!state.proxy.pointsToGateway}catch(err){msg="配置方式 B 失败："+err.message;msgErr=true}}
     else if(act==="restore-proxy"){msg="正在恢复原系统代理…";render();try{await api("proxy/restore","POST");await refresh(false);msg="已恢复原系统代理。"}catch(err){msg="恢复失败："+err.message;msgErr=true}}
     else if(act==="refresh"){await refresh(false);msg="状态已刷新。";msgErr=false}
     busy=false;render();refresh(false);

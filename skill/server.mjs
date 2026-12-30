@@ -4,6 +4,7 @@
 // 实时策略：常驻采集器 collect.mjs --watch（文件监听 + 每秒 stat 变更检测 + 增量缓存），
 //          本服务只负责静态托管，并为 /usage-data.json 提供 ETag / 304，页面每秒静默轮询。
 import http from 'node:http';
+import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, execFileSync, spawnSync } from 'node:child_process';
@@ -65,7 +66,7 @@ function gatewayHttpStatus(timeoutMs = 800) {
       res.on('end', () => {
         try {
           const j = JSON.parse(body);
-          resolve({ running: true, pid: j.pid || null, port: GATEWAY_PORT, caCert: j.caCert || (fs.existsSync(GATEWAY_CA) ? GATEWAY_CA : null), caTrustedHint: false });
+          resolve({ running: true, pid: j.pid || null, port: GATEWAY_PORT, upstreamProxy: j.upstreamProxy || null, caCert: j.caCert || (fs.existsSync(GATEWAY_CA) ? GATEWAY_CA : null), caTrustedHint: false });
         } catch {
           resolve({ running: false, port: GATEWAY_PORT });
         }
@@ -81,12 +82,22 @@ async function gatewayStatus() {
   st.caCert = st.caExists ? GATEWAY_CA : null;
   return st;
 }
-async function startGateway() {
-  const cur = await gatewayStatus();
-  if (cur.running) return { ok: true, ...cur };
+async function startGateway(upstream) {
+  const want = upstream === undefined ? await detectUpstreamProxy() : normalizeProxyHostPort(upstream);
+  let cur = await gatewayStatus();
+  const curUp = normalizeProxyHostPort(cur.upstreamProxy || '');
+  if (cur.running && curUp === want) return { ok: true, ...cur };
+  if (cur.running) {
+    const stopped = await stopGateway();
+    if (!stopped.ok) return stopped;
+    cur = await gatewayStatus();
+    if (cur.running) return { ok: false, error: '重启网关失败：旧进程仍在运行' };
+  }
   if (!fs.existsSync(GATEWAY)) return { ok: false, error: '未找到 timing-gateway.mjs' };
   try {
-    gatewayProc = spawn(process.execPath, [GATEWAY, '--port', String(GATEWAY_PORT)], {
+    const args = [GATEWAY, '--port', String(GATEWAY_PORT)];
+    if (want) args.push('--upstream-proxy', 'http://' + want);
+    gatewayProc = spawn(process.execPath, args, {
       cwd: __dirname,
       stdio: 'ignore',
       windowsHide: true,
@@ -129,7 +140,8 @@ function trustGatewayCA() {
     if (!fs.existsSync(GATEWAY_CA)) { resolve({ ok: false, error: 'CA 证书尚未生成，请先启动网关' }); return; }
     if (process.platform !== 'win32') { resolve({ ok: false, error: '仅支持在 Windows 上一键信任；其他系统请手动导入 CA' }); return; }
     try {
-      const p = spawn('certutil.exe', ['-user', '-addstore', 'Root', GATEWAY_CA], { stdio: 'ignore', windowsHide: false });
+      const certutilExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'certutil.exe');
+      const p = spawn(certutilExe, ['-user', '-addstore', 'Root', GATEWAY_CA], { stdio: 'ignore', windowsHide: false });
       p.on('exit', (code) => resolve({ ok: code === 0, code, caCert: GATEWAY_CA }));
       p.on('error', (e) => resolve({ ok: false, error: String(e?.message || e) }));
     } catch (e) {
@@ -140,10 +152,11 @@ function trustGatewayCA() {
 
 // ── Windows 系统代理一键接管 / 恢复（方式 B） ──
 const INET_KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings';
+const REG_EXE = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'reg.exe');
 const PROXY_BACKUP = path.join(__dirname, 'generated', 'proxy-backup.json');
 function regQueryValue(name) {
   try {
-    const r = spawnSync('reg.exe', ['query', INET_KEY, '/v', name], { encoding: 'utf8', windowsHide: true, timeout: 4000 });
+    const r = spawnSync(REG_EXE, ['query', INET_KEY, '/v', name], { encoding: 'utf8', windowsHide: true, timeout: 4000 });
     if (r.status !== 0) return null;
     const out = r.stdout || '';
     const m = new RegExp(name + '\\s+REG_\\w+\\s+(.+)', 'i').exec(out);
@@ -152,11 +165,59 @@ function regQueryValue(name) {
 }
 function regSet(name, type, value) {
   const args = ['add', INET_KEY, '/v', name, '/t', type, '/d', String(value), '/f'];
-  const r = spawnSync('reg.exe', args, { encoding: 'utf8', windowsHide: true, timeout: 4000 });
-  if (r.status !== 0) throw new Error('写入注册表失败：' + name);
+  const r = spawnSync(REG_EXE, args, { encoding: 'utf8', windowsHide: true, timeout: 4000 });
+  if (r.status !== 0) throw new Error('写入注册表失败：' + name + (r.stderr ? '（' + String(r.stderr).trim().slice(0, 80) + '）' : ''));
 }
 function regDelete(name) {
-  try { spawnSync('reg.exe', ['delete', INET_KEY, '/v', name, '/f'], { encoding: 'utf8', windowsHide: true, timeout: 4000 }); } catch {}
+  try { spawnSync(REG_EXE, ['delete', INET_KEY, '/v', name, '/f'], { encoding: 'utf8', windowsHide: true, timeout: 4000 }); } catch {}
+}
+function normalizeProxyHostPort(s) {
+  if (!s) return '';
+  let raw = String(s).trim();
+  const m = /https=([^;]+)/i.exec(raw) || /http=([^;]+)/i.exec(raw);
+  if (m) raw = m[1].trim();
+  raw = raw.split(';')[0].trim();
+  if (!raw) return '';
+  if (!/^[a-z]+:\/\//i.test(raw)) raw = 'http://' + raw;
+  try {
+    const u = new URL(raw);
+    if (!u.hostname || !u.port) return '';
+    const hp = `${u.hostname.toLowerCase()}:${u.port}`;
+    if ((u.hostname === '127.0.0.1' || u.hostname === 'localhost') && (Number(u.port) === GATEWAY_PORT || Number(u.port) === currentServerPort())) return '';
+    return hp;
+  } catch { return ''; }
+}
+function probeLocalPort(port, timeout = 180) {
+  return new Promise((resolve) => {
+    const sock = net.connect({ host: '127.0.0.1', port });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch {}
+      resolve(ok);
+    };
+    sock.setTimeout(timeout, () => finish(false));
+    sock.once('connect', () => finish(true));
+    sock.once('error', () => finish(false));
+  });
+}
+async function detectUpstreamProxy() {
+  const en = Number(regQueryValue('ProxyEnable') || 0) || 0;
+  const serverVal = regQueryValue('ProxyServer') || '';
+  const regUp = normalizeProxyHostPort(serverVal);
+  if (en === 1 && regUp) return regUp;
+  const candidates = [];
+  if (regUp) candidates.push(regUp);
+  for (const p of [7890, 7897, 7891, 10809, 10808, 1080, 8888, 8889, 6152, 7892, 8080]) {
+    const hp = '127.0.0.1:' + p;
+    if (!candidates.includes(hp)) candidates.push(hp);
+  }
+  for (const hp of candidates) {
+    const p = Number(hp.split(':').pop());
+    if (p && await probeLocalPort(p)) return hp;
+  }
+  return '';
 }
 // 只让需要计时的 LLM/豆包域名走网关，其他网站直连（PAC 分流，不经过网关、不记录）
 const PAC_FILE = path.join(__dirname, 'generated', 'proxy.pac');
@@ -190,21 +251,26 @@ function systemProxyStatus() {
     proxyMode: pacActive ? 'pac' : en === 1 ? 'manual' : 'off',
     proxyServer: pacActive ? pac : serverVal,
     AutoConfigURL: pac,
-    pointsToGateway: pacActive || (en === 1 && /^127\.0\.0\.1:7901$/i.test(serverVal.trim())),
+    pointsToGateway: pacActive || (en === 1 && serverVal.trim() === `127.0.0.1:${GATEWAY_PORT}`),
     backupExists: fs.existsSync(PROXY_BACKUP)
   };
 }
 function notifyProxyChanged() {
   try {
     const ps = `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class W32 { [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr h, uint m, UIntPtr w, string l, uint f, uint t, out UIntPtr r); [DllImport("wininet.dll")] public static extern bool InternetSetOption(IntPtr h, int o, IntPtr b, int l); }'; [W32]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0) | Out-Null; [W32]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0) | Out-Null; $r=[UIntPtr]::Zero; [W32]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', 2, 2000, [ref]$r) | Out-Null`;
-    spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps], { stdio: 'ignore', windowsHide: true });
+    const psExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    spawn(psExe, ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-Command', ps], { stdio: 'ignore', windowsHide: true });
   } catch {}
 }
-function enableSystemProxy() {
+async function enableSystemProxy() {
   const cur = systemProxyStatus();
-  if (cur.pointsToGateway && cur.proxyMode === 'manual') return { ok: true, ...cur };
+  const upstream = await detectUpstreamProxy();
+  // 如果检测到用户已有的代理（如 Clash / v2rayN），让计时网关把流量转发给它，避免抢占代理后国外网站打不开
+  const gs = await startGateway(upstream);
+  if (!gs.ok) return { ok: false, error: gs.error || '计时网关启动失败', ...systemProxyStatus() };
+  // 只在「当前不是我们的代理」或「没有备份」时重新备份，确保恢复时回到用户最新的代理设置
   let origOverride = '';
-  if (!fs.existsSync(PROXY_BACKUP)) {
+  if (!cur.pointsToGateway || !fs.existsSync(PROXY_BACKUP)) {
     fs.mkdirSync(path.dirname(PROXY_BACKUP), { recursive: true });
     const backup = {
       savedAt: Date.now(),
@@ -227,7 +293,7 @@ function enableSystemProxy() {
   regSet('ProxyOverride', 'REG_SZ', override);
   regDelete('AutoConfigURL');
   notifyProxyChanged();
-  return { ok: true, ...systemProxyStatus() };
+  return { ok: true, upstreamProxy: upstream ? 'http://' + upstream : '', ...systemProxyStatus() };
 }
 function restoreSystemProxy() {
   let backup = null;
@@ -270,39 +336,40 @@ const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname.startsWith('/api/gateway/') || url.pathname.startsWith('/api/proxy/')) {
+      const apiPath = url.pathname.replace(/^\/api\/gateway\/proxy\//, '/api/proxy/');
       const sendJson = (obj, code = 200) => {
         res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
         res.end(JSON.stringify(obj));
       };
-      if (url.pathname === '/api/gateway/status') {
+      if (apiPath === '/api/gateway/status') {
         const st = await gatewayStatus();
         sendJson({ ...st, proxy: systemProxyStatus() });
         return;
       }
-      if (req.method === 'POST' && url.pathname === '/api/proxy/enable') {
-        const gs = await gatewayStatus();
-        if (!gs.running) {
-          const sr = await startGateway();
-          if (!sr.ok) { sendJson({ ok: false, error: sr.error }, 500); return; }
+      if (req.method === 'POST' && apiPath === '/api/proxy/enable') {
+        try {
+          const r = await enableSystemProxy();
+          sendJson(r, r.ok ? 200 : 500);
+        } catch (e) {
+          sendJson({ ok: false, error: String(e?.message || e) }, 500);
         }
-        try { sendJson(enableSystemProxy()); } catch (e) { sendJson({ ok: false, error: String(e?.message || e) }, 500); }
         return;
       }
-      if (req.method === 'POST' && url.pathname === '/api/proxy/restore') {
+      if (req.method === 'POST' && apiPath === '/api/proxy/restore') {
         try { sendJson(restoreSystemProxy()); } catch (e) { sendJson({ ok: false, error: String(e?.message || e) }, 500); }
         return;
       }
-      if (req.method === 'POST' && url.pathname === '/api/gateway/start') {
+      if (req.method === 'POST' && apiPath === '/api/gateway/start') {
         const r = await startGateway();
         sendJson(r, r.ok ? 200 : 500);
         return;
       }
-      if (req.method === 'POST' && url.pathname === '/api/gateway/stop') {
+      if (req.method === 'POST' && apiPath === '/api/gateway/stop') {
         const r = await stopGateway();
         sendJson(r, r.ok ? 200 : 500);
         return;
       }
-      if (req.method === 'POST' && url.pathname === '/api/gateway/trust-ca') {
+      if (req.method === 'POST' && apiPath === '/api/gateway/trust-ca') {
         let r = await trustGatewayCA();
         if (!r.ok && /尚未生成/.test(r.error || '')) {
           const s = await startGateway();
@@ -377,5 +444,15 @@ server.on('listening', async () => {
   } catch (e) {
     console.error('[计时网关] 自动启动失败：', e?.message || e);
   }
+  // 守护：若系统代理仍指向本网关但网关意外退出，自动拉起；拉不起来则立刻恢复系统代理，避免断网
+  setInterval(async () => {
+    try {
+      if (!systemProxyStatus().pointsToGateway) return;
+      const gs = await gatewayStatus();
+      if (gs.running) return;
+      const r = await startGateway();
+      if (!r.ok) restoreSystemProxy();
+    } catch {}
+  }, 5000).unref();
 });
 server.listen(port, '127.0.0.1');

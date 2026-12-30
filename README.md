@@ -6,12 +6,18 @@
 
 ## 下载安装（不想 clone 的话）
 
-- 直接下载最新压缩包：[agent-usage-monitor-v1.0.5.zip](https://github.com/zxc2161687/agent-usage-monitor/releases/download/v1.0.5/agent-usage-monitor-v1.0.5.zip)
+- 直接下载最新压缩包：[agent-usage-monitor-v1.0.6.zip](https://github.com/zxc2161687/agent-usage-monitor/releases/download/v1.0.6/agent-usage-monitor-v1.0.6.zip)
 - 全部版本：[Releases](https://github.com/zxc2161687/agent-usage-monitor/releases/latest)
 
 解压后双击 `setup.bat` 即可（需要 Node.js 22+；桌面窗口为可选）。
 
 ## 更新记录
+
+### v1.0.6
+
+- 解决与 Clash / v2rayN 等网络代理的冲突：开启计时网关时自动检测已有代理并串联为上游代理，国外网站继续走原代理，监控只记录 LLM 请求。
+- 修复一键配置方式 B 的接口路径与 `reg.exe` 绝对路径问题；增加网关守护，网关异常退出时自动拉起，拉起失败则恢复系统代理避免断网。
+- 修复桌面窗口 WebView2「Out of Memory」：使用持久化配置目录、关闭 GPU 加速、提高 JS 堆上限，并改进便携版 skill 目录探测。
 
 ### v1.0.5
 

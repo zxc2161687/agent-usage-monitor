@@ -18,11 +18,31 @@ APP_DIR = os.path.dirname(os.path.abspath(__file__))
 BASE_DIR = os.path.dirname(APP_DIR)
 sys.path.insert(0, os.path.join(APP_DIR, "pydeps"))
 
-SKILL_DIR = os.environ.get("USAGE_SKILL_DIR") or (
-    os.path.abspath(os.path.join(BASE_DIR, "..", "skill"))
-    if os.path.isfile(os.path.join(BASE_DIR, "..", "skill", "collect.mjs"))
-    else os.path.expandvars(r"%USERPROFILE%\.workbuddy\skills\agent-usage-monitor")
-)
+def _resolve_skill_dir():
+    cands = []
+    env_dir = os.environ.get("USAGE_SKILL_DIR")
+    if env_dir:
+        cands.append(env_dir)
+    cands.extend([
+        os.path.abspath(os.path.join(BASE_DIR, "..", "skill")),
+        os.path.abspath(os.path.join(BASE_DIR, "skill")),
+        os.path.expandvars(r"%USERPROFILE%\.workbuddy\skills\agent-usage-monitor"),
+        os.path.expandvars(r"%USERPROFILE%\.workbuddy\skills\token-2026-12-28__skillhub"),
+    ])
+    for p in cands:
+        p = os.path.abspath(os.path.expandvars(p))
+        if os.path.isfile(os.path.join(p, "collect.mjs")) and os.path.isfile(os.path.join(p, "server.mjs")):
+            return p
+    skills_root = os.path.expandvars(r"%USERPROFILE%\.workbuddy\skills")
+    if os.path.isdir(skills_root):
+        for name in os.listdir(skills_root):
+            p = os.path.join(skills_root, name)
+            if os.path.isfile(os.path.join(p, "collect.mjs")) and os.path.isfile(os.path.join(p, "server.mjs")):
+                return p
+    return os.path.abspath(os.path.expandvars(cands[0]))
+
+
+SKILL_DIR = _resolve_skill_dir()
 COLLECT = os.path.join(SKILL_DIR, "collect.mjs")
 SERVER = os.path.join(SKILL_DIR, "server.mjs")
 NODE_CANDIDATES = [
@@ -230,7 +250,27 @@ def main():
 
     try:
         icon_path = os.path.join(APP_DIR, "icon.ico")
-        webview.start(boot, gui="edgechromium", debug=False, icon=icon_path if os.path.isfile(icon_path) else None)
+        # 固定持久化 WebView2 配置目录 + 关闭 GPU 加速，避免临时配置损坏或 GPU 内存耗尽导致页面「Out of Memory」
+        storage_dir = os.path.join(
+            os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
+            "UsageMonitor", "WebView2",
+        )
+        try:
+            os.makedirs(storage_dir, exist_ok=True)
+        except Exception:
+            storage_dir = None
+        os.environ.setdefault(
+            "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+            "--disable-gpu --js-flags=--max-old-space-size=4096",
+        )
+        webview.start(
+            boot,
+            gui="edgechromium",
+            debug=False,
+            icon=icon_path if os.path.isfile(icon_path) else None,
+            private_mode=False,
+            storage_path=storage_dir,
+        )
     finally:
         proc = state.get("proc")
         if proc is not None and proc.poll() is None:
