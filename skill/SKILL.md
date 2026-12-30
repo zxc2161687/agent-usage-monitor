@@ -48,6 +48,17 @@ description: 查看、刷新本机 Agent 的用量与 Token 消耗看板（已�
 
 用户说「刷新用量监控」时：重新执行第 1 步（采集脚本会覆盖 `usage-data.json`），服务无需重启；然后让用户刷新右侧页面（或重新调用 `sidebar_create_tab` 打开同一地址）。仍按第 1～4 步操作即可。服务本身会常驻 `collect.mjs --watch` 实时采集（文件监听即时触发；每 1000 ms 轮询兜底、每次校验一个来源轮转；按文件 mtime/size 做增量缓存，未变化的来源直接复用；仅变化时重写快照。`USAGE_POLL_MS` 可改轮询毫秒，`USAGE_NO_CACHE=1` 可临时关缓存，`USAGE_NO_AUTO_COLLECT=1` 可关闭），页面也每 30 秒自动拉取新快照，一般无需手动刷新。
 
+## 首字 / 思考耗时与本地流式计时网关
+
+- **DeepSeek Harness**：从 `session.v4.jsonl.zstd` 的 `step/start` 与 `assistant/message.data.stream` 时间线解析出首 token（TTFT）、思考块耗时、首字（首个非思考输出）与纯解码耗时，会话卡片与「调用明细 → 按轮」会显示「思考 / 首字」列与平均值。
+- **AgnesCode**：从 `cost/ledger` 的原生 `timing` 字段读取 `ttftMs` / `outputMs` / `durationMs`，展示首字与纯输出耗时；没有思考耗时字段时显示 `—`。
+- **其他来源（含豆包、小浣熊、Qwen、Loomy、WorkBuddy 等）**：本地日志通常只有整次请求耗时，可用方案 1「本地流式计时网关」实测：
+  - **一键使用（推荐）**：在监控页面右上角点击「⏱ 计时网关 · 未开启」，或「控制中心 → 本地流式计时网关 → 一键开启计时网关」，在弹窗中点击「确认开启」即可；弹窗内提供可复制的 Base URL / 代理地址和「信任网关证书」按钮（会弹出 Windows 安全确认）。
+  - 命令行启动（备用）：`node <skill>/timing-gateway.mjs --port 7901`（可选 `--upstream-proxy http://127.0.0.1:7890` 走本机代理；`--mitm-hosts all` 允许解密全部 HTTPS 域名）。只记录耗时 / 模型 / token 元数据，不落盘提示词和回复内容。
+  - 反向代理（推荐）：把支持自定义 Base URL 的 Agent 指向 `http://127.0.0.1:7901/https://<上游域名>`（例如 `http://127.0.0.1:7901/https://api.deepseek.com`）。
+  - 客户端/系统代理：把 HTTP(S)_PROXY 设为 `http://127.0.0.1:7901`；HTTPS 需要信任网关生成的 CA 证书 `<skill>/generated/timing-gateway-ca/ca.crt`（仅对匹配的 LLM 域名做中间人解密，其他域名盲转发）。
+  - 日志写入 `<skill>/generated/timing-gateway.jsonl`，采集器自动并入快照，「用量统计」页会显示「本地流式计时网关」面板（TTFT / 思考 / 首字 / 纯解码 / 总耗时 / 输出 token）。
+
 ## 故障处理
 
 - `node:sqlite` 相关报错：Node 版本低于 22，提示用户升级 Node.js 后重试。

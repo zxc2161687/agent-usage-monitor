@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(APP_DIR, "pydeps"))
 SKILL_DIR = os.environ.get("USAGE_SKILL_DIR") or (
     os.path.abspath(os.path.join(BASE_DIR, "..", "skill"))
     if os.path.isfile(os.path.join(BASE_DIR, "..", "skill", "collect.mjs"))
-    else os.path.expandvars(r"%USERPROFILE%\.workbuddy\skills\token-2026-12-28__skillhub")
+    else os.path.expandvars(r"%USERPROFILE%\.workbuddy\skills\agent-usage-monitor")
 )
 COLLECT = os.path.join(SKILL_DIR, "collect.mjs")
 SERVER = os.path.join(SKILL_DIR, "server.mjs")
@@ -102,25 +102,36 @@ def ensure_server(node):
     if url:
         return url, None
     try:
-        proc = subprocess.Popen(
-            [node, SERVER],
-            cwd=SKILL_DIR,
-            creationflags=CREATE_NO_WINDOW,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        flags = CREATE_NO_WINDOW | 0x00000008 | 0x01000000  # DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB
+        try:
+            proc = subprocess.Popen(
+                [node, SERVER],
+                cwd=SKILL_DIR,
+                creationflags=flags,
+                close_fds=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            proc = subprocess.Popen(
+                [node, SERVER],
+                cwd=SKILL_DIR,
+                creationflags=CREATE_NO_WINDOW,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
     except Exception as e:
         log("start server failed: %r" % (e,))
         return "", None
     for _ in range(40):
         time.sleep(0.25)
+        url = find_server()
+        if url:
+            return url, None  # 本地服务交由后台独立常驻，窗口关闭时不终止
         if proc.poll() is not None:
             log("server exited early code=%s" % proc.returncode)
             return "", None
-        url = find_server()
-        if url:
-            return url, proc
-    return "", proc
+    return "", None
 
 
 def focus_existing_window():
@@ -218,7 +229,8 @@ def main():
             pass
 
     try:
-        webview.start(boot, gui="edgechromium", debug=False)
+        icon_path = os.path.join(APP_DIR, "icon.ico")
+        webview.start(boot, gui="edgechromium", debug=False, icon=icon_path if os.path.isfile(icon_path) else None)
     finally:
         proc = state.get("proc")
         if proc is not None and proc.poll() is None:

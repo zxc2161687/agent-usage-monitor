@@ -251,9 +251,10 @@ function collectAgnesAdapter(env) {
       `select session_key, seq, ts, type, origin,
         case when type in ('cost/ledger','tool/call','tool/result','user/message') then substr(cast(data as text),1,12000)
              when type = 'assistant/message' then substr(cast(data as text),1,6000)
+             when type = 'assistant/output' then substr(cast(data as text),1,600)
              else null end as data
         from events
-        where type in ('cost/ledger','user/message','assistant/message','tool/call','tool/result')
+        where type in ('cost/ledger','user/message','assistant/message','tool/call','tool/result','assistant/output')
         order by session_key, seq`
     ).all();
   } finally {
@@ -273,6 +274,7 @@ function collectAgnesAdapter(env) {
     const prompts = [], calls = [], stepsArr = [];
     const tools = /* @__PURE__ */ new Map();
     const pending = /* @__PURE__ */ new Map();
+    const outMap = /* @__PURE__ */ new Map();
     const tokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, est: 0 };
     const modelCount = /* @__PURE__ */ new Map();
     let first = Infinity, last = 0, peak = 0, toolResults = 0, images = 0, firstAssistant = "", firstUser = "", round = -1;
@@ -306,6 +308,16 @@ function collectAgnesAdapter(env) {
             if (!firstAssistant) firstAssistant = clean(p.text, 80);
           }
         }
+      } else if (e.type === "assistant/output" && d) {
+        const eff = d.effectId;
+        if (eff && Number.isFinite(ts)) {
+          let rec = outMap.get(eff);
+          if (!rec) { rec = { firstTs: 0, thinkTs: 0, textTs: 0 }; outMap.set(eff, rec); }
+          const ch = d.chars || {};
+          if (!rec.firstTs) rec.firstTs = ts;
+          if (!rec.thinkTs && Number(ch.thinking) > 0) rec.thinkTs = ts;
+          if (!rec.textTs && Number(ch.text) > 0) rec.textTs = ts;
+        }
       } else if (e.type === "cost/ledger" && d) {
         const t = d.tokens || {};
         const inp = Number(t.input) || 0, outp = Number(t.output) || 0, cr = Number(t.cacheRead) || 0, cw = Number(t.cacheWrite) || 0, rs = Number(t.reasoning) || 0;
@@ -316,8 +328,22 @@ function collectAgnesAdapter(env) {
         tokens.reasoning += rs;
         const m = d.model || d.response && d.response.model || "unknown";
         modelCount.set(m, (modelCount.get(m) || 0) + 1);
-        const ms = Number(d.timing && d.timing.durationMs) || 0;
-        stepsArr.push({ i: stepsArr.length + 1, r: Math.max(0, round), in: inp + cr, out: outp, c: cr, ret: 0, tools: "", m, ms, purpose: d.purpose || "" });
+        const timing = d.timing || {};
+        const ms = Number(timing.durationMs) || 0;
+        const step = { i: stepsArr.length + 1, r: Math.max(0, round), in: inp + cr, out: outp, c: cr, ret: 0, tools: "", m, ms, purpose: d.purpose || "" };
+        if (rs > 0) step.rt = rs;
+        const ttft = Number(timing.ttftMs) || Number(timing.firstOutputMs) || 0;
+        const decode = Number(timing.outputMs) || 0;
+        if (ttft > 0) step.ttftMs = Math.round(ttft);
+        if (decode > 0) step.decodeMs = Math.round(decode);
+        const orec = d.effectId ? outMap.get(d.effectId) : null;
+        if (orec && orec.textTs && Number.isFinite(ts) && ms > 0) {
+          const stepStart = ts - ms;
+          const ft = orec.textTs - stepStart;
+          if (ft > 0 && ft <= ms + 1500) step.firstTextMs = Math.round(ft);
+          if (orec.thinkTs && orec.textTs > orec.thinkTs) step.thinkMs = Math.round(orec.textTs - orec.thinkTs);
+        }
+        stepsArr.push(step);
         peak = Math.max(peak, inp + cr);
       } else if (e.type === "tool/call" && d) {
         const name = String(d.name || "unknown");
@@ -469,7 +495,7 @@ function finishSession(s) {
       const name = st.m || s.model || "\u672A\u77E5\u6A21\u578B";
       let rec = byModel.get(name);
       if (!rec) {
-        rec = { name, total: 0, input: 0, output: 0, cacheRead: 0, steps: 0 };
+        rec = { name, total: 0, input: 0, output: 0, cacheRead: 0, steps: 0, genOut: 0, genMs: 0, avgSpeed: null };
         byModel.set(name, rec);
       }
       rec.total += (st.in || 0) + (st.out || 0);
@@ -480,7 +506,12 @@ function finishSession(s) {
       if (st.ms > 0 && st.out > 0 && st.ms >= 150 && st.out / st.ms <= 1) {
         genOut += st.out;
         genMs += st.ms;
+        rec.genOut += st.out;
+        rec.genMs += st.ms;
       }
+    }
+    for (const rec of byModel.values()) {
+      rec.avgSpeed = rec.genMs > 0 && rec.genOut > 0 ? rec.genOut / (rec.genMs / 1e3) : null;
     }
     s.models = [...byModel.values()].sort((a, b) => b.total - a.total);
     s.avgSpeed = genMs > 0 && genOut > 0 ? genOut / (genMs / 1e3) : null;
@@ -495,6 +526,16 @@ function finishSession(s) {
     s.genOut = 0;
     s.genMs = 0;
   }
+  const avgOf = (key) => {
+    const vals = s.stepsArr.map((st) => Number(st[key]) || 0).filter((v) => v > 0);
+    return vals.length ? Math.round(vals.reduce((a, b) => a + b, 0) / vals.length) : null;
+  };
+  const thinkSum = s.stepsArr.reduce((a, st) => a + (Number(st.thinkMs) || 0), 0);
+  s.timing.ttftMs = avgOf("ttftMs");
+  s.timing.firstTextMs = avgOf("firstTextMs");
+  s.timing.decodeMs = avgOf("decodeMs");
+  s.timing.thinkMs = thinkSum > 0 ? thinkSum : null;
+  s.timing.timingSamples = s.stepsArr.filter((st) => (Number(st.ttftMs) || 0) > 0).length;
   return s;
 }
 
@@ -751,6 +792,20 @@ async function analyzeFile(file) {
     if (ts && lastBoundaryTs && ts > lastBoundaryTs && ts - lastBoundaryTs < 18e5) ms = ts - lastBoundaryTs;
     return { i: r.stepsArr.length + 1, r: Math.max(0, round), in: 0, out: 0, c: 0, ret: 0, tools: "", m: model, ms };
   };
+  const applyRawModelCalls = (step, pd) => {
+    const calls = pd && pd.rawUsage && pd.rawUsage.model_calls;
+    if (!step || !Array.isArray(calls) || !calls.length) return;
+    const c = calls.find((x) => x && x.result === "success") || calls[calls.length - 1];
+    if (!c) return;
+    const ttft = Number(c.time_to_first_token_ms) || 0;
+    const dur = Number(c.duration_ms) || 0;
+    if (ttft > 0) step.ttftMs = Math.round(ttft);
+    if (dur > 0) {
+      step.ms = Math.round(dur);
+      if (ttft > 0) step.decodeMs = Math.max(0, Math.round(dur - ttft));
+    }
+    if (c.model && !step.m) step.m = String(pd.requestModelName || c.model);
+  };
   const applyUsage = (step, u) => {
     if (!step || !u) return;
     const inp = Number(u.input_tokens ?? u.inputTokens ?? 0) || 0;
@@ -761,11 +816,19 @@ async function analyzeFile(file) {
     step.in = inp + cr + cw;
     step.out = out;
     step.c = cr;
+    if (reasoning > 0) step.rt = reasoning;
     r.tokens.input += inp;
     r.tokens.output += out;
     r.tokens.cacheRead += cr;
     r.tokens.cacheWrite += cw;
     r.tokens.reasoning += reasoning;
+  };
+  const applyProviderReasoning = (step, pd) => {
+    if (!step || !pd || !pd.usage) return;
+    const arr = Array.isArray(pd.usage.outputTokensDetails) ? pd.usage.outputTokensDetails : [];
+    let rr = 0;
+    for (const x of arr) rr += Number(x && x.reasoning_tokens) || 0;
+    if (rr > 0) step.rt = rr;
   };
   const rl = readline.createInterface({ input: fs2.createReadStream(file), crlfDelay: Infinity });
   for await (const line of rl) {
@@ -808,6 +871,8 @@ async function analyzeFile(file) {
           if (text && !r.firstAssistant) r.firstAssistant = clean(text, 80);
         }
         const step = r.stepKeyByEventId.get(mid);
+        applyRawModelCalls(step, pd);
+        applyProviderReasoning(step, pd);
         if (o.message?.usage && !usageSeen.has(mid)) {
           usageSeen.add(mid);
           applyUsage(step, o.message.usage);
@@ -825,6 +890,8 @@ async function analyzeFile(file) {
           r.stepsArr.push(step);
           r.stepKeyByEventId.set(mid, step);
         }
+        applyRawModelCalls(step, pd);
+        applyProviderReasoning(step, pd);
         applyUsage(step, o.message.usage);
       }
     } else if (type === "function_call") {
@@ -837,6 +904,8 @@ async function analyzeFile(file) {
         r.stepsArr.push(step);
         r.stepKeyByEventId.set(mid, step);
       }
+      applyRawModelCalls(step, pd);
+        applyProviderReasoning(step, pd);
       if (mid && o.message?.usage && !usageSeen.has(mid)) {
         usageSeen.add(mid);
         applyUsage(step, o.message.usage);
@@ -1750,6 +1819,61 @@ function decompress(dat, buf) {
   return cct(bufs, ol);
 }
 
+// 从 DeepSeek Harness 的 assistant/message.data.stream 时间线中提取：首 token、思考耗时、首可见输出、纯解码耗时
+function timingFromDeepSeekStream(stream, endTs, startTs) {
+  let arr = stream;
+  if (typeof arr === "string") {
+    try { arr = JSON.parse(arr); } catch { return null; }
+  }
+  if (!Array.isArray(arr) || !arr.length) return null;
+  let firstAny = Infinity, lastAny = 0, firstVisible = Infinity, thinkMs = 0;
+  const reasonOpen = /* @__PURE__ */ new Map();
+  const reasonDone = /* @__PURE__ */ new Set();
+  for (const e of arr) {
+    if (!e || typeof e !== "object") continue;
+    const t0 = Number(e.time0) || 0;
+    if (t0 > 0) {
+      firstAny = Math.min(firstAny, t0);
+      let dtSum = 0;
+      if (Array.isArray(e.dt)) for (const d of e.dt) dtSum += Number(d) || 0;
+      lastAny = Math.max(lastAny, t0 + dtSum);
+    }
+    if (e.type === "chunk" && e.chunk) {
+      const t = Number(e.time) || 0;
+      if (t > 0) {
+        firstAny = Math.min(firstAny, t);
+        lastAny = Math.max(lastAny, t);
+      }
+      const c = e.chunk;
+      if (c.type === "block-start") {
+        if (c.blockType === "reasoning") {
+          if (t > 0) reasonOpen.set(c.index, t);
+        } else if (t > 0) {
+          firstVisible = Math.min(firstVisible, t);
+        }
+      } else if (c.type === "block-end") {
+        if (c.block && c.block.type === "reasoning" && reasonOpen.has(c.index) && !reasonDone.has(c.index)) {
+          const s = reasonOpen.get(c.index);
+          if (t > s) thinkMs += t - s;
+          reasonDone.add(c.index);
+        }
+      }
+    }
+  }
+  if (!Number.isFinite(firstAny) || firstAny <= 0) return null;
+  let start = Number(startTs) || 0;
+  if (!start || start > firstAny) start = firstAny;
+  let end = Number(endTs) > 0 ? Number(endTs) : lastAny;
+  if (end < lastAny) end = lastAny;
+  const visible = Number.isFinite(firstVisible) ? firstVisible : firstAny;
+  return {
+    ttftMs: Math.max(0, Math.round(firstAny - start)),
+    firstTextMs: Math.max(0, Math.round(visible - start)),
+    thinkMs: Math.max(0, Math.round(thinkMs)),
+    decodeMs: Math.max(0, Math.round(end - visible)),
+    durationMs: Math.max(0, Math.round(end - start))
+  };
+}
 // tools/sources/deepseek.mjs
 var meta4 = {
   id: "deepseek",
@@ -1822,6 +1946,7 @@ function analyze(file) {
   let round = -1;
   const pending = /* @__PURE__ */ new Map();
   const stepByKey = /* @__PURE__ */ new Map();
+  const stepStartByKey = /* @__PURE__ */ new Map();
   let lastBoundaryTs = 0;
   const callTs = /* @__PURE__ */ new Map();
   for (const line of lines) {
@@ -1836,7 +1961,10 @@ function analyze(file) {
     if (ts > r.lastTs) r.lastTs = ts;
     if (ts && (!r.firstTs || ts < r.firstTs)) r.firstTs = ts;
     const t = o.type;
-    if (t === "user/message") {
+    if (t === "step/start") {
+      const k = `${o.data?.turn}:${o.data?.step}`;
+      if (ts) stepStartByKey.set(k, ts);
+    } else if (t === "user/message") {
       if (ts) lastBoundaryTs = ts;
       const txt = stripInjected(textOf(o.data?.content));
       if (txt) {
@@ -1852,6 +1980,13 @@ function analyze(file) {
       if (model && !r.model) r.model = String(model);
       const stepMs = ts && lastBoundaryTs && ts > lastBoundaryTs && ts - lastBoundaryTs < 18e5 ? ts - lastBoundaryTs : 0;
       const step = { i: r.stepsArr.length + 1, r: Math.max(0, round), in: 0, out: 0, c: 0, ret: 0, tools: "", m: String(model || ""), ms: stepMs };
+      const tm = timingFromDeepSeekStream(d.stream, ts, stepStartByKey.get(`${d.turn}:${d.step}`));
+      if (tm) {
+        if (tm.ttftMs > 0) step.ttftMs = tm.ttftMs;
+        if (tm.thinkMs > 0) step.thinkMs = tm.thinkMs;
+        if (tm.firstTextMs > 0) step.firstTextMs = tm.firstTextMs;
+        if (tm.decodeMs > 0) step.decodeMs = tm.decodeMs;
+      }
       if (u) {
         const inp = Number(u.inputTokens ?? u.input_tokens ?? 0) || 0;
         const out = Number(u.outputTokens ?? u.output_tokens ?? 0) || 0;
@@ -1860,6 +1995,8 @@ function analyze(file) {
         step.in = inp + cr + cw;
         step.out = out;
         step.c = cr;
+        const rt = Number(u.reasoningTokens ?? u.reasoning_tokens ?? u.completion_thinking_tokens ?? 0) || (Array.isArray(u.outputTokensDetails) ? u.outputTokensDetails.reduce((a, x) => a + (Number(x && x.reasoning_tokens) || 0), 0) : 0);
+        if (rt > 0) step.rt = rt;
         r.tokens.input += inp;
         r.tokens.output += out;
         r.tokens.cacheRead += cr;
@@ -2265,6 +2402,150 @@ function loadRaccoonCached(env) {
   }
   return map;
 }
+
+import { DatabaseSync as __RcNodeDb } from "node:sqlite";
+var __rcRelayCache = new Map();
+function loadRaccoonRelayEvents(env, rawId) {
+  const p = path6.join(env.home || "", ".office-raccoon", "user-data", "mobile-relay", "event-outbox.sqlite3");
+  let ent = __rcRelayCache.get(rawId);
+  if (!ent) { ent = { lastId: 0, events: [], checkedAt: 0, dbPath: p, failed: false }; __rcRelayCache.set(rawId, ent); }
+  const now = Date.now();
+  if (now - ent.checkedAt < 1500) return ent.events;
+  ent.checkedAt = now;
+  if (!fs6.existsSync(p)) return ent.events;
+  let db = null;
+  try {
+    db = new __RcNodeDb(p, { readOnly: true });
+    const rows = db.prepare("SELECT id, created_at, event_json FROM events WHERE local_conversation_id = ? AND id > ? AND (event_json LIKE '%assistant_message_delta%' OR event_json LIKE '%\"stage_type\":\"think\"%') ORDER BY id").all(String(rawId), ent.lastId);
+    for (const row of rows) {
+      if (row.id > ent.lastId) ent.lastId = row.id;
+      let o; try { o = JSON.parse(row.event_json); } catch { continue; }
+      const t = Date.parse(row.created_at || "");
+      if (!t) continue;
+      const pl = o.payload || {};
+      if (o.type === "assistant_stage_update" && pl.stage_type === "think" && typeof pl.delta === "string" && pl.delta) {
+        ent.events.push({ t, kind: "think" });
+      } else if (o.type === "assistant_message_delta" && typeof pl.delta === "string" && pl.delta) {
+        ent.events.push({ t, kind: "text" });
+      }
+    }
+    if (ent.events.length > 40000) ent.events = ent.events.slice(-30000);
+  } catch {} finally { try { if (db) db.close(); } catch {} }
+  return ent.events;
+}
+function raccoonRelayWindow(events, lo, hi) {
+  if (!events || !events.length || hi <= lo) return null;
+  let l = 0, r = events.length;
+  while (l < r) { const m = (l + r) >> 1; if (events[m].t < lo) l = m + 1; else r = m; }
+  let firstThink = 0, lastThink = 0, firstText = 0;
+  for (let i = l; i < events.length; i++) {
+    const e = events[i];
+    if (e.t > hi) break;
+    if (e.kind === "think") { if (!firstThink) firstThink = e.t; lastThink = e.t; }
+    else if (e.kind === "text") { if (!firstText) firstText = e.t; }
+  }
+  if (!firstThink && !firstText) return null;
+  return { firstThink, lastThink, firstText };
+}
+
+var __rcAgentLogCache = new Map();
+function loadRaccoonAgentLog(env, rawId) {
+  const home = env.home || "";
+  const p = path6.join(home, ".office-raccoon", "agent", "log", "sessions", String(rawId) + ".jsonl");
+  if (!fs6.existsSync(p)) return { byTs: [], lastTs: 0 };
+  let st;
+  try { st = fs6.statSync(p); } catch { return { byTs: [], lastTs: 0 }; }
+  let ent = __rcAgentLogCache.get(p);
+  const sameFile = ent && ent.size === st.size && ent.mtimeMs === Math.round(st.mtimeMs);
+  const relayEvents = loadRaccoonRelayEvents(env, rawId);
+  const relayChanged = ent ? ent.relayRef !== relayEvents || ent.relayLen !== relayEvents.length : true;
+  if (sameFile && !relayChanged) return ent;
+  let offset = ent && st.size >= ent.offset ? ent.offset : 0;
+  let byTs = ent && offset === ent.offset ? ent.byTs : [];
+  let reqMap = ent && offset === ent.offset && ent.reqMap ? ent.reqMap : /* @__PURE__ */ new Map();
+  if (offset === 0) { byTs = []; reqMap = /* @__PURE__ */ new Map(); }
+  let lastTs = ent && offset === ent.offset ? ent.lastTs : 0;
+  try {
+    const len = st.size - offset;
+    if (len > 0) {
+      const fd = fs6.openSync(p, "r");
+      const buf = Buffer.alloc(len);
+      fs6.readSync(fd, buf, 0, len, offset);
+      fs6.closeSync(fd);
+      const nl = buf.lastIndexOf(10);
+      if (nl >= 0) {
+        const text = buf.slice(0, nl + 1).toString("utf8");
+        offset += nl + 1;
+        for (const line of text.split("\n")) {
+          if (!line.trim()) continue;
+          let d; try { d = JSON.parse(line); } catch { continue; }
+          const t = Date.parse(d.timestamp || "");
+          if (t > lastTs) lastTs = t;
+          if (d.event === "llm.request") {
+            const cid = d.llm_call_id || (d.data && d.data.llm_call_id) || "";
+            if (cid && t) reqMap.set(cid, t);
+          } else if (d.event === "llm.response" && d.data) {
+            const tm = d.data.timing || {};
+            const u = d.data.usage || {};
+            const cid = d.llm_call_id || (d.data && d.data.llm_call_id) || "";
+            const durationMs = Number(tm.duration_ms) || 0;
+            const reqTs = (cid && reqMap.get(cid)) || (t && durationMs ? t - durationMs : 0);
+            byTs.push({
+              ts: t || 0,
+              reqTs,
+              ttftLog: Number(tm.first_event_ms || tm.first_content_ms || tm.ttfb_ms) || 0,
+              firstContentLog: Number(tm.first_content_ms || tm.first_event_ms || tm.ttfb_ms) || 0,
+              durationMs,
+              hasThink: !!(d.data.thinking && String(d.data.thinking).trim()),
+              promptTokens: Number(u.prompt_tokens) || 0,
+              completionTokens: Number(u.completion_tokens) || 0,
+              cachedTokens: Number(u.cached_tokens) || 0
+            });
+          }
+        }
+        if (byTs.length > 1) byTs.sort((a, b) => a.ts - b.ts);
+      }
+    }
+  } catch {}
+  // 用本机中继发件箱里的 think / text 增量时间戳计算：首字（可见正文）耗时、思考耗时
+  for (let i = 0; i < byTs.length; i++) {
+    const en = byTs[i];
+    if (en.relayDone && !relayChanged) continue;
+    const reqTs = en.reqTs || (en.durationMs ? en.ts - en.durationMs : en.ts);
+    const nextReq = i + 1 < byTs.length && byTs[i + 1].reqTs ? byTs[i + 1].reqTs : 0;
+    let hi = en.ts + 4000;
+    if (nextReq && nextReq - 100 < hi) hi = nextReq - 100;
+    const rw = raccoonRelayWindow(relayEvents, Math.max(0, reqTs - 150), hi);
+    const dur = en.durationMs || 0;
+    const clamp = (v, max) => Math.max(0, Math.min(Math.round(v), max > 0 ? max : Math.round(v)));
+    let ttft = en.ttftLog > 0 ? en.ttftLog : 0;
+    let firstText = 0;
+    let think = 0;
+    if (rw) {
+      if (!ttft && reqTs && (rw.firstThink || rw.firstText)) ttft = Math.max(0, (rw.firstThink || rw.firstText) - reqTs);
+      if (rw.firstText && reqTs) firstText = clamp(rw.firstText - reqTs, dur || 0);
+      if (rw.firstThink && rw.firstText) think = clamp(rw.firstText - rw.firstThink, dur || 0);
+      else if (rw.firstThink && rw.lastThink && rw.lastThink > rw.firstThink) think = clamp(rw.lastThink - rw.firstThink, dur || 0);
+    }
+    en.ttft = ttft;
+    en.firstText = firstText > 0 ? firstText : (en.firstContentLog > 0 ? clamp(en.firstContentLog, dur || 0) : 0);
+    en.thinkMs = think > 0 ? think : 0;
+    en.decodeMs = dur > 0 && en.firstText > 0 ? Math.max(0, dur - en.firstText) : (dur > 0 && en.firstContentLog > 0 ? Math.max(0, dur - en.firstContentLog) : 0);
+    en.relayDone = true;
+  }
+  ent = { size: st.size, mtimeMs: Math.round(st.mtimeMs), offset, byTs, lastTs, reqMap, relayRef: relayEvents, relayLen: relayEvents.length };
+  __rcAgentLogCache.set(p, ent);
+  return ent;
+}
+function nearestRaccoonTiming(byTs, ts) {
+  if (!byTs.length || !ts) return null;
+  let lo = 0, hi = byTs.length - 1;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (byTs[mid].ts < ts) lo = mid + 1; else hi = mid; }
+  let best = byTs[lo];
+  if (lo > 0 && Math.abs(byTs[lo - 1].ts - ts) < Math.abs(best.ts - ts)) best = byTs[lo - 1];
+  return Math.abs(best.ts - ts) <= 3000 ? best : null;
+}
+
 function collect6FromIndex(env) {
   const sessions2 = [];
   let files = 0, bytes = 0;
@@ -2287,6 +2568,7 @@ function collect6FromIndex(env) {
       if (!sm || !sm.id) continue;
       const rawId = String(sm.id);
       if (seen.has(rawId)) continue;
+      const agentLog = loadRaccoonAgentLog(env, rawId);
       const steps = (sm.steps || []).filter((st) => st && st.usageReported !== false && ((Number(st.promptTokens) || 0) + (Number(st.completionTokens) || 0) > 0 || (Number(st.totalTokens) || 0) > 0));
       const toolCallsRaw = Array.isArray(sm.permToolCalls) ? sm.permToolCalls : [];
       if (!steps.length && !toolCallsRaw.length) continue;
@@ -2318,6 +2600,9 @@ function collect6FromIndex(env) {
         const m = String(st.model || "");
         if (m) model = m;
         if (Number(st.tokenLimit) > tokenLimit) tokenLimit = Number(st.tokenLimit);
+        const stTs = Number(st.timestamp) || 0;
+        const rtm = nearestRaccoonTiming(agentLog.byTs, stTs);
+        const rtk = Number(st.reasoningTokens ?? st.reasoning_tokens ?? st.thinkingTokens ?? 0) || 0;
         stepsArr.push({
           i: stepsArr.length + 1,
           r: turn - 1,
@@ -2326,7 +2611,12 @@ function collect6FromIndex(env) {
           c: cached,
           ms,
           m: m || void 0,
-          tools: Array.isArray(st.tools) ? st.tools.join(",") : ""
+          tools: Array.isArray(st.tools) ? st.tools.join(",") : "",
+          ttftMs: rtm && rtm.ttft > 0 ? rtm.ttft : void 0,
+          firstTextMs: rtm && rtm.firstText > 0 ? rtm.firstText : void 0,
+          decodeMs: rtm && rtm.decodeMs > 0 ? rtm.decodeMs : void 0,
+          thinkMs: rtm && rtm.thinkMs > 0 ? rtm.thinkMs : void 0,
+          rt: rtk > 0 ? rtk : void 0
         });
       }
       const tools = /* @__PURE__ */ new Map();
@@ -2349,7 +2639,7 @@ function collect6FromIndex(env) {
       const createdAt = Number(sm.createdAt) || 0;
       const updatedAt = Number(sm.updatedAt) || 0;
       const lastTs = steps.length ? Number(steps[steps.length - 1].timestamp) || 0 : 0;
-      const lastActive = Math.max(updatedAt, lastTs);
+      const lastActive = Math.max(updatedAt, lastTs, agentLog.lastTs || 0);
       const usedSkills = Array.isArray(sm.usedSkills) ? sm.usedSkills : [];
       const skills = usedSkills.map((n) => ({ name: String(n), count: 1 }));
       sessions2.push({
@@ -2791,7 +3081,7 @@ var SIG_ROOTS = {
   "qwenwork": (env) => [path8.join(env.home, ".qwenworkcn", ".harness", "flash-cli", "qwenwork", "qwenwork.db"), path8.join(env.home, ".qwenworkcn", ".harness", "flash-cli", "qwenwork", "qwenwork.db-wal")],
   "deepseek": (env) => [path8.join(env.home, ".dsh", "sessions")],
   "box-agent": (env) => [path8.join(env.home, ".box-agent")],
-  "raccoon-office": (env) => [path8.join(env.home, ".office-raccoon", "user-data", "usage-monitor"), path8.join(env.home, ".office-raccoon", "user-data", "local-chat.sqlite3"), path8.join(env.home, ".office-raccoon", "user-data", "local-chat.sqlite3-wal"), path8.join(env.appdata, "office-raccoon")],
+  "raccoon-office": (env) => [path8.join(env.home, ".office-raccoon", "user-data", "usage-monitor"), path8.join(env.home, ".office-raccoon", "user-data", "local-chat.sqlite3"), path8.join(env.home, ".office-raccoon", "user-data", "local-chat.sqlite3-wal"), path8.join(env.home, ".office-raccoon", "user-data", "mobile-relay", "event-outbox.sqlite3"), path8.join(env.home, ".office-raccoon", "agent", "log", "sessions"), path8.join(env.appdata, "office-raccoon")],
   "loomy": (env) => [path8.join(env.home, ".loomy", "harnesses")],
   "qwen": (env) => [path8.join(env.home, ".qwen", "usage"), path8.join(env.home, ".qwen", "usage_record.jsonl"), path8.join(env.home, ".qwen", "projects")],
   "agnes": (env) => [path8.join(env.appdata, "AgnesCode", "agh", "data", "sessions.db"), path8.join(env.appdata, "AgnesCode", "agh", "data", "sessions.db-wal")]
@@ -2844,15 +3134,54 @@ function sigForAdapter(env, id) {
   parts.sort();
   return createHash("sha1").update(parts.join("\n")).digest("hex");
 }
+var GATEWAY_LOG = path8.join(__dirname, "generated", "timing-gateway.jsonl");
+function gatewayLogSig() {
+  try {
+    const st = fs8.statSync(GATEWAY_LOG);
+    return st.size + "|" + Math.round(st.mtimeMs);
+  } catch {
+    return "none";
+  }
+}
+function loadGatewayTiming() {
+  const out = { updatedAt: null, requests: [], summary: { count: 0, avgTtftMs: null, avgFirstTextMs: null, avgThinkMs: null, avgDecodeMs: null, avgDurationMs: null, completionTokens: 0 } };
+  let raw;
+  try {
+    raw = fs8.readFileSync(GATEWAY_LOG, "utf8");
+  } catch {
+    return out;
+  }
+  const lines = raw.split(/\r?\n/).filter(Boolean).slice(-300);
+  for (const line of lines) {
+    try {
+      const o = JSON.parse(line);
+      if (o && typeof o === "object") out.requests.push(o);
+    } catch {}
+  }
+  out.requests = out.requests.slice(-120);
+  const avg = (k) => {
+    const vals = out.requests.map((r) => Number(r[k])).filter((v) => Number.isFinite(v) && v > 0);
+    return vals.length ? Math.round(vals.reduce((a, b) => a + b, 0) / vals.length) : null;
+  };
+  out.summary.count = out.requests.length;
+  out.summary.avgTtftMs = avg("ttftMs");
+  out.summary.avgFirstTextMs = avg("firstTextMs");
+  out.summary.avgThinkMs = avg("thinkMs");
+  out.summary.avgDecodeMs = avg("decodeMs");
+  out.summary.avgDurationMs = avg("durationMs");
+  out.summary.completionTokens = out.requests.reduce((a, r) => a + (Number(r.completionTokens) || 0), 0);
+  out.updatedAt = out.requests.length ? out.requests[out.requests.length - 1].endTs || out.requests[out.requests.length - 1].ts || null : null;
+  return out;
+}
 async function runCollect(sigs) {
   const __t0 = Date.now();
   let cache = CACHE_MEM;
   if (!cache) {
-    cache = { v: 1, adapters: {} };
+    cache = { v: 5, adapters: {} };
     try {
       if (fs8.existsSync(CACHE_FILE)) {
         const c = JSON.parse(fs8.readFileSync(CACHE_FILE, "utf8"));
-        if (c && c.v === 1 && c.adapters) cache = c;
+        if (c && c.v === 5 && c.adapters) cache = c;
       }
     } catch {
     }
@@ -2910,6 +3239,7 @@ async function runCollect(sigs) {
   sessions.sort((a, b) => b.lastActive - a.lastActive);
   const data = {
     generatedAt: Date.now(),
+    gateway: loadGatewayTiming(),
     workspace: WORKSPACE,
     hostSource: HOST_SOURCE || null,
     singleSource: !!HOST_SOURCE,
@@ -2953,6 +3283,7 @@ if (!WATCH_MODE) {
   await runCollect(sigs);
 } else {
   let sigs = {};
+  let gwSig = gatewayLogSig();
   let first = true;
   let wakeResolve = null;
   let wakeFlag = false;
@@ -3020,6 +3351,11 @@ if (!WATCH_MODE) {
         changed = true;
       }
     }
+    const gwNow = gatewayLogSig();
+    if (gwNow !== gwSig) {
+      gwSig = gwNow;
+      changed = true;
+    }
     if (changed) {
       const t0 = Date.now();
       try {
@@ -3034,3 +3370,4 @@ if (!WATCH_MODE) {
     await wait(POLL_MS);
   }
 }
+

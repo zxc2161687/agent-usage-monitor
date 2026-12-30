@@ -113,7 +113,7 @@ function ez(){
 }
 
 // 全局状态：source = "all" 表示本机全部 Agent；sessionId = "" 表示当前 Agent 的总览（默认）
-var R={tab:ez(),source:"all",sessionId:(typeof globalThis<"u"&&globalThis.__USAGE_SESSION__)||"",range:"7d",rank:"session",detailTab:globalThis.__USAGE_DETAIL__==="summary"?"summary":"round",metric:"ctx",windowSize:512e3,toolQuery:"",connected:!1};
+var R={tab:ez(),source:"all",sessionId:(typeof globalThis<"u"&&globalThis.__USAGE_SESSION__)||"",model:"",range:"7d",rank:"session",detailTab:globalThis.__USAGE_DETAIL__==="summary"?"summary":"round",metric:"ctx",windowSize:512e3,toolQuery:"",connected:!1};
 var F=e=>String(e??"").replace(/[&<>"']/g,n=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[n]);
 var A=e=>Number.isFinite(e)?Math.round(e).toLocaleString("en-US"):"—";
 function yf(e){return e.replace(/\.0+$/,"").replace(/(\.\d*?)0+$/,"$1")}
@@ -124,6 +124,7 @@ function rb(e){return Number.isFinite(e)?(e*100).toFixed(1)+"%":"—"}
 var tz=()=>typeof globalThis<"u"&&!0;
 function sc(e){if(!(e>0))return"—";
   let n=e/1e3;return n<60?n.toFixed(1)+"s":n<3600?Math.floor(n/60)+"m"+Math.round(n%60)+"s":(n/3600).toFixed(1)+"h"}
+var gwf=e=>!(e>0)?"—":e<1000?Math.round(e)+"ms":(e/1e3).toFixed(2)+"s";
 var Zt=e=>String(e).padStart(2,"0");
 function at(e,n=!0){
   let i=new Date(e),o=`${i.getFullYear()}-${Zt(i.getMonth()+1)}-${Zt(i.getDate())}`;return n?`${o} ${Zt(i.getHours())}:${Zt(i.getMinutes())}`:o}
@@ -150,6 +151,59 @@ function Kw(e){
 function Yi(){return R.source==="all"?Le:Le.filter(e=>e.source===R.source)}
 function Sf(){let e=Yi();return e.find(n=>n.id===R.sessionId)||e[0]||null}
 var Xi=e=>e.title||`会话 ${String(e.id).slice(-6)}`;
+// 当前会话的模型切换：仅当所选模型确实属于该会话时生效
+function activeModelOf(e){
+  return R.model&&e&&Array.isArray(e.models)&&e.models.some(m=>m.name===R.model)?R.model:"";
+}
+function stepModelName(e,st){return st.m||e.model||"未知模型"}
+function speedOfSteps(steps){
+  let out=0,ms=0;
+  for(let st of steps||[])if(st.ms>0&&st.out>0&&st.ms>=150&&st.out/st.ms<=1){out+=st.out;ms+=st.ms}
+  return{genOut:out,genMs:ms,avgSpeed:ms>0&&out>0?out/(ms/1e3):null}
+}
+function decodeSpeedOfSteps(steps){
+  let out=0,ms=0,n=0;
+  for(let st of steps||[]){
+    if(!(st.decodeMs>0&&st.out>0))continue;
+    const tok=Math.max(0,st.out-(st.rt>0?st.rt:0));
+    if(!(tok>0)||st.decodeMs<150||tok/st.decodeMs>1)continue;
+    out+=tok;ms+=st.decodeMs;n++;
+  }
+  return{genOut:out,genMs:ms,avgSpeed:ms>0&&out>0?out/(ms/1e3):null,samples:n}
+}
+function standardDecodeSpeedOfSteps(steps){
+  let out=0,ms=0,n=0;
+  for(let st of steps||[]){
+    let gen=st.ms>0&&st.ttftMs>0?st.ms-st.ttftMs:(st.decodeMs>0?st.decodeMs:0);
+    if(!(st.out>0&&gen>0)||gen<150||st.out/gen>1)continue;
+    out+=st.out;ms+=gen;n++;
+  }
+  return{genOut:out,genMs:ms,avgSpeed:ms>0&&out>0?out/(ms/1e3):null,samples:n}
+}
+function speedTone(v){if(!(v>0))return"neutral";return v>=50?"tone-fast":v>=20?"tone-normal":v>=10?"tone-slow":"tone-very-slow"}
+function speedLevelText(v){if(!(v>0))return"";return v>=50?"快（≥50 tok/s）":v>=20?"正常（20–50 tok/s）":v>=10?"偏慢（10–20 tok/s）":"很慢（<10 tok/s）"}
+function ttftTone(ms){if(!(ms>0))return"neutral";return ms<=2000?"tone-fast":ms<=5000?"tone-normal":ms<=10000?"tone-slow":"tone-very-slow"}
+function ttftLevelText(ms){if(!(ms>0))return"";return ms<=2000?"快（≤2s）":ms<=5000?"正常（2–5s）":ms<=10000?"偏慢（5–10s）":"很慢（>10s）"}
+function toolsOfSteps(e,S){
+  let mp=new Map;
+  for(let q of S||[])for(let nm of String(q.tools||"").split(",").map(x=>x.trim()).filter(Boolean))mp.set(nm,(mp.get(nm)||0)+1);
+  return[...mp.entries()].map(([name,count])=>({name,count,fails:0})).sort((a,b)=>b.count-a.count)
+}
+function sessionModelOptions(e){
+  let ms=Array.isArray(e.models)?e.models.filter(m=>m&&m.name):[];
+  return ms.length>1?ms:[];
+}
+function sessionModelChips(e){
+  let ms=sessionModelOptions(e);if(!ms.length)return"";
+  let cur=activeModelOf(e);
+  return`<div class="toolbar" style="margin:8px 0 2px;flex-wrap:wrap;gap:8px">
+      <span class="muted">按模型查看：</span>
+      <div class="chips" role="group" aria-label="按模型查看">
+        <button class="chip" data-act="set-model" data-v="" aria-pressed="${cur===""}">全部模型 <span class="muted">${A(ms.length)} 个</span></button>
+        ${ms.map(m=>`<button class="chip" data-act="set-model" data-v="${F(m.name)}" aria-pressed="${cur===m.name}" title="${F(m.name)} · ${A(m.total)} Token"><span class="ellipsis" style="display:inline-block;max-width:220px;vertical-align:bottom">${F(m.name)}</span> <span class="muted">${ce(m.total)}</span></button>`).join("")}
+      </div>
+    </div>`;
+}
 
 // 来源筛选（全部 / 各 Agent）
 function wf(){if(vr())return"";
@@ -182,13 +236,13 @@ function agg(list){
     models:new Map(),tools:new Map(),skills:new Map(),realMin:1/0};
   for(let s of list){
     let t=s.tokens||{},n=kn(s);
-    r.total+=t.total||0;r.steps+=s.steps||0;r.rounds+=s.rounds||0;r.toolCalls+=s.toolCalls||0;r.toolFails+=s.toolFails||0;r.toolResults+=s.toolResults||0;
+    r.steps+=s.steps||0;r.rounds+=s.rounds||0;r.toolCalls+=s.toolCalls||0;r.toolFails+=s.toolFails||0;r.toolResults+=s.toolResults||0;
     r.lastActive=Math.max(r.lastActive,s.lastActive||0);
     if(n){
-      r.realSessions++;r.realTotal+=t.total||0;r.input+=t.input||0;r.output+=t.output||0;r.cacheRead+=t.cacheRead||0;r.cacheWrite+=t.cacheWrite||0;r.est+=t.est||0;
+      r.realSessions++;r.total+=t.total||0;r.realTotal+=t.total||0;r.input+=t.input||0;r.output+=t.output||0;r.cacheRead+=t.cacheRead||0;r.cacheWrite+=t.cacheWrite||0;r.est+=t.est||0;
       r.genOut+=s.genOut||0;r.genMs+=s.genMs||0;
       r.realMin=Math.min(r.realMin,(s.lastActive||0)||r.realMin);
-      for(let m of s.models||[]){let x=r.models.get(m.name)||{name:m.name,sessions:0,total:0,input:0,output:0,cacheRead:0};x.sessions++;x.total+=m.total||0;x.input+=m.input||0;x.output+=m.output||0;x.cacheRead+=m.cacheRead||0;r.models.set(m.name,x)}
+      for(let m of s.models||[]){let x=r.models.get(m.name)||{name:m.name,sessions:0,total:0,input:0,output:0,cacheRead:0,genOut:0,genMs:0};let tm=m.genMs===void 0&&s.stepsArr?speedOfSteps(s.stepsArr.filter(st=>stepModelName(s,st)===m.name)):{genOut:m.genOut||0,genMs:m.genMs||0};x.sessions++;x.total+=m.total||0;x.input+=m.input||0;x.output+=m.output||0;x.cacheRead+=m.cacheRead||0;x.genOut+=tm.genOut;x.genMs+=tm.genMs;r.models.set(m.name,x)}
     }else{
       r.estSessions++;r.estTotal+=t.total||0;r.estOut+=t.out||0;r.estCall+=t.call||0;r.estResult+=t.result||0;r.estText+=t.text||0;r.estUser+=t.user||0;
     }
@@ -199,6 +253,7 @@ function agg(list){
   r.cacheRate=rin>0?r.cacheRead/rin:null;
   r.avgSpeed=r.genMs>0&&r.genOut>0?r.genOut/(r.genMs/1e3):null;
   r.toolRate=r.toolCalls?(r.toolCalls-r.toolFails)/r.toolCalls:null;
+  for(let x of r.models.values())x.avgSpeed=x.genMs>0&&x.genOut>0?x.genOut/(x.genMs/1e3):null;
   return r;
 }
 
@@ -223,14 +278,14 @@ function tokenItems(a){
 }
 function tokenTag(srcOrSession){
   let real=srcOrSession.realTokens!==void 0?!!srcOrSession.realTokens:kn(srcOrSession);
-  return`<span class="tag ${real?"real":""}">${real?"实测 Token":"估算 Token"}</span>`;
+  return real?`<span class="tag real">实测 Token</span>`:"";
 }
 function modelTable(a){
   let st=[...a.models.values()].sort((x,y)=>y.total-x.total),cc=st.reduce((s,x)=>s+x.total,0)||1;
   if(!st.length)return'<div class="empty">所选会话日志未记录模型字段（豆包工作/豆包等估算来源不含模型信息）</div>';
   return`<div class="table-scroll"><table>
-        <thead><tr><th>模型</th><th class="num">会话</th><th class="num">Token 合计</th><th class="num">输入</th><th class="num">输出</th><th class="num">缓存读取</th><th class="num">占比</th></tr></thead>
-        <tbody>${st.map(x=>`<tr><td><b>${F(x.name)}</b></td><td class="num">${A(x.sessions)}</td><td class="num">${ce(x.total)}</td><td class="num">${ce(x.input)}</td><td class="num">${ce(x.output)}</td><td class="num">${ce(x.cacheRead)}</td><td class="num">${(x.total/cc*100).toFixed(1)}%</td></tr>`).join("")}</tbody>
+        <thead><tr><th>模型</th><th class="num">会话</th><th class="num">Token 合计</th><th class="num">输入</th><th class="num">输出</th><th class="num">缓存读取</th><th class="num">平均输出吞吐</th><th class="num">占比</th></tr></thead>
+        <tbody>${st.map(x=>`<tr><td><b>${F(x.name)}</b></td><td class="num">${A(x.sessions)}</td><td class="num">${ce(x.total)}</td><td class="num">${ce(x.input)}</td><td class="num">${ce(x.output)}</td><td class="num">${ce(x.cacheRead)}</td><td class="num">${Number.isFinite(x.avgSpeed)?x.avgSpeed.toFixed(1)+" tok/s":"—"}</td><td class="num">${(x.total/cc*100).toFixed(1)}%</td></tr>`).join("")}</tbody>
       </table></div>`;
 }
 function sessionRows(list,limit){
@@ -242,7 +297,7 @@ function sessionRows(list,limit){
         <tbody>${arr.map(s=>`<tr data-act="open-session" data-v="${F(s.source)}" data-sid="${F(s.id)}" style="cursor:pointer" title="点击查看该会话用量">
           <td><div class="ellipsis" style="max-width:420px">${F(Xi(s))}</div></td>
           <td>${F(at(s.lastActive))}</td>
-          <td class="num">${kn(s)?"":"≈ "}${ce(s.tokens.total)}</td>
+          <td class="num">${kn(s)?ce(s.tokens.total):"—"}</td>
           <td class="num">${A(s.steps)}</td>
           <td class="num">${A(s.rounds)}</td>
         </tr>`).join("")}</tbody>
@@ -251,7 +306,7 @@ function sessionRows(list,limit){
 function dailyData(list,days){
   days=days||14;
   let end=Qi(_e.generatedAt||Date.now()),map=new Map();
-  for(let s of list){let k=Gi(s.lastActive);map.set(k,(map.get(k)||0)+(s.tokens?.total||0))}
+  for(let s of list){if(!kn(s))continue;let k=Gi(s.lastActive);map.set(k,(map.get(k)||0)+(s.tokens?.total||0))}
   let arr=[];
   for(let i=days-1;i>=0;i--){let d=end-i*gr,k=Gi(d);arr.push({label:k,tick:Wi(d),value:map.get(k)||0})}
   return arr;
@@ -272,14 +327,10 @@ function nzAll(){
         <button class="subtle-link" data-act="open-agent" data-v="${F(src.id)}">查看总用量 →</button>
       </div>
       <div class="tag-list" style="margin:0 0 6px">${tokenTag(src)}${models}</div>
-      <p class="stat-label">Token 用量${real?"（实测）":"（估算）"}</p>
-      <div class="stat-value">${ce(a.total)}</div>
       <div class="stat-sub" style="margin-bottom:8px">${A(a.sessions)} 个会话 · ${A(a.rounds)} 轮 · ${A(a.steps)} 步 · 最后活动 ${F(at(a.lastActive))}</div>
-      <div class="track" style="margin-bottom:8px">${barFromItems(items)}</div>
-      <div class="kv">${rowsFromItems(items)}</div>
+      ${real?`<p class="stat-label">Token 用量（实测）</p><div class="stat-value">${ce(a.total)}</div><div class="track" style="margin-bottom:8px">${barFromItems(items)}</div><div class="kv">${rowsFromItems(items)}</div>`:""}
       <div class="muted" style="margin-top:10px;display:flex;gap:12px;flex-wrap:wrap">
-        <span>缓存命中率 ${a.cacheRate===null?"—":rb(a.cacheRate)}</span>
-        <span>平均速度 ${a.avgSpeed===null?"—":a.avgSpeed.toFixed(1)+" tok/s"}</span>
+        ${real?`<span>缓存命中率 ${a.cacheRate===null?"—":rb(a.cacheRate)}</span><span>平均速度 ${a.avgSpeed===null?"—":a.avgSpeed.toFixed(1)+" tok/s"}</span>`:""}
         <span>工具成功率 ${a.toolRate===null?"—":(a.toolRate*100).toFixed(1)+"%"}（${A(a.toolCalls)} 次）</span>
       </div>
       <div style="border-top:1px solid var(--line);margin:12px 0 8px"></div>
@@ -292,10 +343,10 @@ function nzAll(){
     <div class="card flat">
       <div class="card-head"><p class="card-title">本机全部 Agent 用量</p><span class="muted">按 Agent 类型排列 · 共 ${groups.length} 个有数据的 Agent</span></div>
       <div class="grid cols-4">
-        <div><p class="stat-label">Token 合计</p><div class="stat-value">${ce(g.total)}</div><div class="stat-sub">实测 ${ce(g.realTotal)} · 估算 ${ce(g.estTotal)}</div></div>
+        <div><p class="stat-label">Token 合计</p><div class="stat-value">${ce(g.total)}</div><div class="stat-sub">实测 ${A(g.realSessions)} 个会话${g.estSessions?` · ${A(g.estSessions)} 个会话无实测 Token`:""}</div></div>
         <div><p class="stat-label">会话 / 步数</p><div class="stat-value neutral">${A(Le.length)}</div><div class="stat-sub">轮次 ${A(g.rounds)} · 步数 ${A(g.steps)}</div></div>
         <div><p class="stat-label">缓存命中率（实测）</p><div class="stat-value ${g.cacheRate===null?"":"ok"}">${g.cacheRate===null?"—":rb(g.cacheRate)}</div><div class="stat-sub">缓存读取 ${ce(g.cacheRead)} / 输入 ${ce(g.input+g.cacheRead)}</div></div>
-        <div><p class="stat-label">平均生成速度（实测）</p><div class="stat-value ${g.avgSpeed===null?"":"ok"}">${g.avgSpeed===null?"—":g.avgSpeed.toFixed(1)+" tok/s"}</div><div class="stat-sub">输出 ${ce(g.genOut)} ÷ 生成耗时 ${(g.genMs/1e3).toFixed(0)} 秒</div></div>
+        <div><p class="stat-label">平均输出吞吐（实测）</p><div class="stat-value ${g.avgSpeed===null?"":"ok"}">${g.avgSpeed===null?"—":g.avgSpeed.toFixed(1)+" tok/s"}</div><div class="stat-sub">输出 ${ce(g.genOut)}（含思考）÷ 总耗时 ${(g.genMs/1e3).toFixed(0)} 秒</div></div>
       </div>
     </div>
     ${cards||'<div class="card"><div class="empty">还没有采集到任何 Agent 的会话记录。</div></div>'}
@@ -304,7 +355,7 @@ function nzAll(){
 
 // ── 会话概览 · 指定 Agent：该 Agent 总用量统计（默认） ──
 function nzAgentBody(list){
-  let src=xf.get(R.source)||{},a=agg(list),real=!!src.realTokens,items=tokenItems(a),daily=dailyData(list,14);
+  let src=xf.get(R.source)||{},a=agg(list),real=!!src.realTokens&&a.realSessions>0,items=tokenItems(a),daily=dailyData(list,14),allSteps=list.flatMap(s=>s.stepsArr||[]),ds=decodeSpeedOfSteps(allSteps),dg=ds.avgSpeed,dds=standardDecodeSpeedOfSteps(allSteps),ddg=dds.avgSpeed,ttftArr=allSteps.map(x=>x.ttftMs).filter(v=>v>0),ttftOnlyAvg=ttftArr.length?Math.round(ttftArr.reduce((a,b)=>a+b,0)/ttftArr.length):null;
   let tools=[...a.tools.values()].sort((x,y)=>y.count-x.count).slice(0,6),tc=tools[0]?.count||1;
   let toolHtml=tools.length?tools.map(x=>`
       <div class="bar-row">
@@ -327,14 +378,17 @@ function nzAgentBody(list){
     </div>
 
     <div class="grid cols-4">
-      <div class="card"><p class="stat-label">Token 合计${real?"（实测）":"（估算）"}</p><div class="stat-value">${ce(a.total)}</div><div class="stat-sub">${a.realSessions&&a.estSessions?`实测 ${ce(a.realTotal)} · 估算 ${ce(a.estTotal)}`:real?`输入 ${A(a.input)} · 缓存读取 ${A(a.cacheRead)} · 输出 ${A(a.output)}`:`合计 ${A(a.total)} · 其中输出约 ${A(a.estOut)}`}</div></div>
-      <div class="card"><p class="stat-label">缓存命中率${real?"（实测）":""}</p><div class="stat-value ${a.cacheRate===null?"":"ok"}">${a.cacheRate===null?"—":rb(a.cacheRate)}</div><div class="stat-sub">${a.cacheRate===null?"该 Agent 日志不含缓存读取计量":`缓存读取 ${A(a.cacheRead)} / 输入合计 ${A(a.input+a.cacheRead)}`}</div></div>
-      <div class="card"><p class="stat-label">平均生成速度${real?"（实测）":""}</p><div class="stat-value ${a.avgSpeed===null?"":"ok"}">${a.avgSpeed===null?"—":a.avgSpeed.toFixed(1)+" tok/s"}</div><div class="stat-sub">${a.avgSpeed===null?"该 Agent 日志不含逐条时间戳或 token":`输出 ${ce(a.genOut)} ÷ 生成耗时 ${(a.genMs/1e3).toFixed(0)} 秒`}</div></div>
+      <div class="card"${real?"":' style="display:none"'}><p class="stat-label">Token 合计（实测）</p><div class="stat-value">${ce(a.total)}</div><div class="stat-sub">输入 ${A(a.input)} · 缓存读取 ${A(a.cacheRead)} · 输出 ${A(a.output)}</div></div>
+      <div class="card"${real?"":' style="display:none"'}><p class="stat-label">缓存命中率（实测）</p><div class="stat-value ${a.cacheRate===null?"":"ok"}">${a.cacheRate===null?"—":rb(a.cacheRate)}</div><div class="stat-sub">${a.cacheRate===null?"该 Agent 日志不含缓存读取计量":`缓存读取 ${A(a.cacheRead)} / 输入合计 ${A(a.input+a.cacheRead)}`}</div></div>
+      <div class="card"${real?"":' style="display:none"'}><p class="stat-label">平均输出吞吐（实测）</p><div class="stat-value ${a.avgSpeed===null?"neutral":"ok"}">${a.avgSpeed===null?"—":a.avgSpeed.toFixed(1)+" tok/s"}</div><div class="stat-sub">${a.avgSpeed===null?"该 Agent 日志不含逐条时间戳或 token":`输出 ${ce(a.genOut)}（含思考）÷ 总耗时 ${(a.genMs/1e3).toFixed(0)} 秒`}</div></div>
+      <div class="card"><p class="stat-label">纯解码速度（首字后）</p><div class="stat-value ${speedTone(dg)}">${dg===null?"—":dg.toFixed(1)+" tok/s"}</div><div class="stat-sub">${dg===null?"该 Agent 缺少解码耗时或有效输出 Token":`${speedLevelText(dg)} · 已扣思考/首字等待 · 样本 ${A(ds.samples)} 步 · 首字后输出 ${A(ds.genOut)} tok ÷ ${(ds.genMs/1e3).toFixed(1)} 秒`}</div></div>
+      <div class="card"><p class="stat-label">首 token 耗时（TTFT）</p><div class="stat-value ${ttftTone(ttftOnlyAvg)}">${ttftOnlyAvg===null?"—":gwf(ttftOnlyAvg)}</div><div class="stat-sub">${ttftOnlyAvg===null?"该 Agent 缺少首 token 计时":`${ttftLevelText(ttftOnlyAvg)} · 平均每步请求 → 首个 token · 样本 ${A(ttftArr.length)} 步`}</div></div>
+      <div class="card"><p class="stat-label">标准解码速度（含思考 token）</p><div class="stat-value ${speedTone(ddg)}">${ddg===null?"—":ddg.toFixed(1)+" tok/s"}</div><div class="stat-sub">${ddg===null?"该 Agent 缺少解码耗时或有效输出 Token":`${speedLevelText(ddg)} · 首 token 后全部输出 ${A(dds.genOut)} tok ÷ ${(dds.genMs/1e3).toFixed(1)} 秒（不扣思考）`}</div></div>
       <div class="card"><p class="stat-label">工具调用成功率</p><div class="stat-value ok">${a.toolRate===null?"—":(a.toolRate*100).toFixed(1)+"%"}</div><div class="stat-sub">成功 ${A(a.toolCalls-a.toolFails)} 次 · 失败 ${A(a.toolFails)} 次 · 共 ${A(a.toolCalls)} 次</div></div>
-      <div class="card"><p class="stat-label">会话数</p><div class="stat-value neutral">${A(a.sessions)}</div><div class="stat-sub">实测 ${A(a.realSessions)} 个 · 估算 ${A(a.estSessions)} 个</div></div>
+      <div class="card"><p class="stat-label">会话数</p><div class="stat-value neutral">${A(a.sessions)}</div><div class="stat-sub">实测 ${A(a.realSessions)} 个${a.estSessions?` · 无实测 Token ${A(a.estSessions)} 个`:""}</div></div>
     </div>
 
-    <div class="card">
+    <div class="card"${real?"":' style="display:none"'}>
       <div class="card-head">
         <p class="card-title">Token 构成</p>
         <span class="muted">${real?"按官方 usage 累计":"按消息类别估算"} · 合计 ${A(a.total)} Token</span>
@@ -344,7 +398,7 @@ function nzAgentBody(list){
       <div class="muted" style="margin-top:10px">${real?"实测来源的 Token 为官方 usage（输入未命中缓存、缓存读取、缓存写入、输出）逐步累加；缓存命中率 = 缓存读取 ÷（输入 + 缓存读取）。":"估算来源按消息类别（助手回复、工具调用记录、工具返回、用户消息）字符估算，未扣除运行时对上下文的裁剪与摘要。"}</div>
     </div>
 
-    <div class="card">
+    <div class="card"${real?"":' style="display:none"'}>
       <div class="card-head">
         <p class="card-title">每日 Token（近 14 天）</p>
         <span class="muted">按会话最后活动日期归档 · 实测与估算合并</span>
@@ -352,7 +406,7 @@ function nzAgentBody(list){
       ${oz(daily)}
     </div>
 
-    <div class="card">
+    <div class="card"${real?"":' style="display:none"'}>
       <div class="card-head">
         <p class="card-title">模型消耗</p>
         <span class="muted">按官方 usage 逐步骤归属到模型 · Token 合计含缓存读取</span>
@@ -382,34 +436,36 @@ function nzAgentBody(list){
 
 // ── 会话概览 · 单个会话：该会话的用量详情 ──
 function nzSessionBody(e){
-  let n=kn(e),i=e.tokens,o=Math.max(0,e.toolCalls-e.toolFails),t=e.toolCalls?(o/e.toolCalls*100).toFixed(1):null,r=R.windowSize,a=r?Math.min(999,e.peakContext/r*100):0,s=a>=100?">100%":a.toFixed(1)+"%",u=(n?Qw:Gw).map(N=>({...N,v:i[N.k]||0})).filter(N=>N.v>0),l=u.reduce((N,me)=>N+me.v,0)||1,p=u.map(N=>`<i style="width:${(N.v/l*100).toFixed(2)}%;background:${N.color}" title="${F(N.name)} ${A(N.v)}"></i>`).join(""),f=u.map(N=>`
+  let n=kn(e),am=activeModelOf(e),mm=am?(e.models||[]).find(x=>x.name===am)||null:null,S0=e.stepsArr||[],S=am?S0.filter(x=>stepModelName(e,x)===am):S0,ti=mm?{total:mm.total||0,input:mm.input||0,output:mm.output||0,cacheRead:mm.cacheRead||0,cacheWrite:0,est:0}:e.tokens,tm=am?speedOfSteps(S):{genOut:e.genOut||0,genMs:e.genMs||0,avgSpeed:Number.isFinite(e.avgSpeed)?e.avgSpeed:null},i=ti,o=Math.max(0,e.toolCalls-e.toolFails),t=e.toolCalls?(o/e.toolCalls*100).toFixed(1):null,r=R.windowSize,a=r?Math.min(999,(am?S.reduce((q,x)=>Math.max(q,x.in||0),0):e.peakContext)/r*100):0,s=a>=100?">100%":a.toFixed(1)+"%",u=(n?Qw:Gw).map(N=>({...N,v:i[N.k]||0})).filter(N=>N.v>0),l=u.reduce((N,me)=>N+me.v,0)||1,p=u.map(N=>`<i style="width:${(N.v/l*100).toFixed(2)}%;background:${N.color}" title="${F(N.name)} ${A(N.v)}"></i>`).join(""),f=u.map(N=>`
       <div class="row">
         <span class="k"><span class="dot" style="background:${N.color}"></span>${F(N.name)}</span>
         <span class="v">${n?"":"≈ "}${A(N.v)} <span class="muted">${(N.v/l*100).toFixed(1)}%</span></span>
-      </div>`).join(""),m=n&&i.input+i.cacheRead>0?i.cacheRead/(i.input+i.cacheRead):null,g=Number.isFinite(e.avgSpeed)?e.avgSpeed:null,$=n?e.models&&e.models.length?e.models.map(N=>N.name).slice(0,3).join("、"):e.model||"":"",k=$?`模型：${F($)}`:"模型：未记录（该 Agent 日志不含模型字段）",I=e.contextWindow||r,S=e.stepsArr||[],P=S[S.length-1]||{},C=P.in||0,K=P.out||0,V=C+K,ae=Math.max(0,I-V),We=N=>I?(N/I*100).toFixed(1)+"%":"0%",yt=[{k:"in",v:C,color:"#3B82F6"},{k:"out",v:K,color:"#10B981"},{k:"remain",v:ae,color:"var(--border, #E5E7EB)"}].filter(N=>N.v>0).map(N=>`<i style="width:${(N.v/I*100).toFixed(2)}%;background:${N.color}"></i>`).join(""),tt=[{name:"输入",v:C,color:"#3B82F6"},{name:"输出",v:K,color:"#10B981"},{name:"剩余空间",v:ae,color:"#9CA3AF"}].map(N=>`<div class="row"><span class="k"><span class="dot" style="background:${N.color}"></span>${N.name}</span><span class="v">${A(N.v)} <span class="muted">${We(N.v)}</span></span></div>`).join(""),_t=u.map(N=>`<i style="width:${(N.v/l*100).toFixed(2)}%;background:${N.color}" title="${F(N.name)} ${A(N.v)}"></i>`).join(""),Lt=u.map(N=>`<div class="row"><span class="k"><span class="dot" style="background:${N.color}"></span>${F(N.name)}</span><span class="v">${n?"":"≈ "}${A(N.v)} <span class="muted">${(N.v/l*100).toFixed(1)}%</span></span></div>`).join(""),st=e.tools.slice(0,6),cc=st[0]?.count||1,uc=st.length?st.map(N=>`
+      </div>`).join(""),m=n&&i.input+i.cacheRead>0?i.cacheRead/(i.input+i.cacheRead):null,g=tm.avgSpeed,$=n?e.models&&e.models.length?e.models.map(N=>N.name).slice(0,3).join("、"):e.model||"":"",k=am?`模型：${F(am)}（已按模型筛选）`:$?`模型：${F($)}`:"模型：未记录（该 Agent 日志不含模型字段）",I=e.contextWindow||r,P=S[S.length-1]||{},C=P.in||0,K=P.out||0,V=C+K,ae=Math.max(0,I-V),We=N=>I?(N/I*100).toFixed(1)+"%":"0%",yt=[{k:"in",v:C,color:"#3B82F6"},{k:"out",v:K,color:"#10B981"},{k:"remain",v:ae,color:"var(--border, #E5E7EB)"}].filter(N=>N.v>0).map(N=>`<i style="width:${(N.v/I*100).toFixed(2)}%;background:${N.color}"></i>`).join(""),tt=[{name:"输入",v:C,color:"#3B82F6"},{name:"输出",v:K,color:"#10B981"},{name:"剩余空间",v:ae,color:"#9CA3AF"}].map(N=>`<div class="row"><span class="k"><span class="dot" style="background:${N.color}"></span>${N.name}</span><span class="v">${A(N.v)} <span class="muted">${We(N.v)}</span></span></div>`).join(""),_t=u.map(N=>`<i style="width:${(N.v/l*100).toFixed(2)}%;background:${N.color}" title="${F(N.name)} ${A(N.v)}"></i>`).join(""),Lt=u.map(N=>`<div class="row"><span class="k"><span class="dot" style="background:${N.color}"></span>${F(N.name)}</span><span class="v">${n?"":"≈ "}${A(N.v)} <span class="muted">${(N.v/l*100).toFixed(1)}%</span></span></div>`).join(""),st=(am?toolsOfSteps(e,S):e.tools).slice(0,6),cc=st[0]?.count||1,uc=st.length?st.map(N=>`
       <div class="bar-row">
         <span class="name">${F(N.name)}</span>
         <span class="bar"><i style="width:${(N.count/cc*100).toFixed(1)}%"></i></span>
         <span class="val">${A(N.count)} 次${N.fails?` · 失败 ${N.fails}`:""}</span>
       </div>`).join(""):'<div class="muted">本会话没有工具调用记录</div>',D=e.skills.length?e.skills.map(N=>`<span class="tag accent">${F(N.name)} × ${N.count}</span>`).join(""):'<span class="muted">本来源未识别到技能读取记录</span>',Z=n?`输入 ${A(i.input)} · 缓存读取 ${A(i.cacheRead)} · 输出 ${A(i.output)}${i.est?` · 未计量估算 ${A(i.est)}`:""}`:`合计 ${A(i.total)} · 其中输出约 ${A(i.out)}`,pe=n?"按每步实测输入（含缓存）取峰值":"按轨迹全文累计估算，未扣除运行时对上下文的裁剪与摘要";
+  let ttftS=S.map(x=>x.firstTextMs>0?x.firstTextMs:(x.ttftMs>0?x.ttftMs:0)).filter(v=>v>0),ttftAvgS=ttftS.length?Math.round(ttftS.reduce((a,b)=>a+b,0)/ttftS.length):null,thinkSteps=S.filter(x=>x.thinkMs>0),thinkAvgS=thinkSteps.length?Math.round(thinkSteps.reduce((a,x)=>a+x.thinkMs,0)/thinkSteps.length):null,ds=decodeSpeedOfSteps(S),dg=ds.avgSpeed,ttftOnlyS=S.map(x=>x.ttftMs||0).filter(v=>v>0),ttftOnlyAvg=ttftOnlyS.length?Math.round(ttftOnlyS.reduce((a,b)=>a+b,0)/ttftOnlyS.length):null,dds=standardDecodeSpeedOfSteps(S),ddg=dds.avgSpeed;
   return`
     <div class="card flat">
       <div class="card-head" style="margin-bottom:6px">
         <h2 class="card-title" style="color:var(--text);font-size:14px">${F(Xi(e))}</h2>
-        <span class="muted">最后活动 ${F(at(e.lastActive))}</span>
+        <span class="muted" title="该会话最后一条记录的时间，不是监控刷新时间">会话最后活动 ${F(at(e.lastActive))}</span>
       </div>
       <div class="tag-list" style="margin:0 0 6px">
         <span class="tag accent">${F(kf(e.source))}</span>
-        <span class="tag ${n?"real":""}">${n?"实测 Token":"估算 Token"}</span>
+        ${n?'<span class="tag real">实测 Token</span>':""}
         ${e.model?`<span class="tag">${F(e.model)}</span>`:""}
         ${e.cost!=null?`<span class="tag">费用 ${F(rz(e.cost))}</span>`:""}
       </div>
       <div class="muted">会话 ${F(String(e.rawId||e.id).slice(-8))} · ${A(e.rounds)} 轮提问 · ${A(e.steps)} 步 · ${A(e.toolCalls)} 次工具调用 · ${A(e.toolResults)} 条工具结果</div>
     </div>
+    ${sessionModelChips(e)}
 
     <div class="grid cols-2">
-      <div class="card has-tip" tabindex="0">
-        <p class="stat-label">${n?"Token 用量（实测）":"Token 用量（估算）"}</p>
+      <div class="card has-tip" tabindex="0"${n?"":' style="display:none"'}>
+        <p class="stat-label">Token 用量（实测）</p>
         <div class="stat-value">${ce(i.total)}</div>
         <div class="stat-sub" style="margin-bottom:2px">${k}</div>
         <div class="stat-sub">${F(Z)}</div>
@@ -422,15 +478,35 @@ function nzSessionBody(e){
           <div class="muted" style="margin-top:8px">步数 ${A(e.steps)} · 工具调用 ${A(e.toolCalls)} · 工具结果 ${A(e.toolResults)}${e.images?` · 图片 ${A(e.images)} 张`:""}${e.subSteps?` · 子任务步数 ${A(e.subSteps)}`:""}</div>
         </div>
       </div>
-      <div class="card">
+      <div class="card"${n?"":' style="display:none"'}>
         <p class="stat-label">缓存命中率（实测）</p>
         <div class="stat-value ${m===null?"":"ok"}">${m===null?"—":rb(m)}</div>
         <div class="stat-sub">${m===null?"该 Agent 日志不含缓存读取计量":`缓存读取 ${A(i.cacheRead)} / 输入合计 ${A(i.input+i.cacheRead)}`}</div>
       </div>
-      <div class="card">
-        <p class="stat-label">平均生成速度（实测）</p>
+      <div class="card"${n?"":' style="display:none"'}>
+        <p class="stat-label">平均输出吞吐（实测）${am?` · ${F(am)}`:""}</p>
         <div class="stat-value ${g===null?"":"ok"}">${g===null?"—":g.toFixed(1)+" tok/s"}</div>
-        <div class="stat-sub">${g===null?"该 Agent 日志不含逐条时间戳或 token":`输出 ${ce(e.genOut||0)} ÷ 生成耗时 ${(e.genMs/1e3).toFixed(0)} 秒`}</div>
+        <div class="stat-sub">${g===null?"该 Agent 日志不含逐条时间戳或 token":`输出 ${ce(tm.genOut||0)}（含思考）÷ 总耗时 ${(tm.genMs/1e3).toFixed(0)} 秒${am?"（仅该模型）":""}`}</div>
+      </div>
+      <div class="card">
+        <p class="stat-label">思考耗时 / 首字耗时${am?` · ${F(am)}`:""}</p>
+        <div class="stat-value ${thinkAvgS===null&&ttftAvgS===null?"":"ok"}">${thinkAvgS===null?"—":gwf(thinkAvgS)} <span class="muted" style="font-size:12px;font-weight:400">思考</span> · ${ttftAvgS===null?"—":gwf(ttftAvgS)} <span class="muted" style="font-size:12px;font-weight:400">首字</span></div>
+        <div class="stat-sub">${thinkAvgS===null&&ttftAvgS===null?"该来源日志未记录首字/思考时间（可用本地计时网关补齐）":`平均每步 · 思考样本 ${A(thinkSteps.length)} 步${thinkAvgS===null?"（无思考耗时）":""} · 首字样本 ${A(ttftS.length)} 步`}</div>
+      </div>
+      <div class="card">
+        <p class="stat-label">纯解码速度（首字后）${am?` · ${F(am)}`:""}</p>
+        <div class="stat-value ${speedTone(dg)}">${dg===null?"—":dg.toFixed(1)+" tok/s"}</div>
+        <div class="stat-sub">${dg===null?"该会话缺少解码耗时或有效输出 Token":`${speedLevelText(dg)} · 已扣思考/首字等待 · 样本 ${A(ds.samples)} 步 · 首字后输出 ${A(ds.genOut)} tok ÷ ${(ds.genMs/1e3).toFixed(1)} 秒`}</div>
+      </div>
+      <div class="card">
+        <p class="stat-label">首 token 耗时（TTFT）${am?` · ${F(am)}`:""}</p>
+        <div class="stat-value ${ttftTone(ttftOnlyAvg)}">${ttftOnlyAvg===null?"—":gwf(ttftOnlyAvg)}</div>
+        <div class="stat-sub">${ttftOnlyAvg===null?"该会话缺少首 token 计时":`${ttftLevelText(ttftOnlyAvg)} · 平均每步请求 → 首个 token · 样本 ${A(ttftOnlyS.length)} 步`}</div>
+      </div>
+      <div class="card">
+        <p class="stat-label">标准解码速度（含思考 token）${am?` · ${F(am)}`:""}</p>
+        <div class="stat-value ${speedTone(ddg)}">${ddg===null?"—":ddg.toFixed(1)+" tok/s"}</div>
+        <div class="stat-sub">${ddg===null?"该会话缺少解码耗时或有效输出 Token":`${speedLevelText(ddg)} · 首 token 后全部输出 ${A(dds.genOut)} tok ÷ ${(dds.genMs/1e3).toFixed(1)} 秒（不扣思考）`}</div>
       </div>
       <div class="card">
         <p class="stat-label">工具调用成功率</p>
@@ -439,7 +515,7 @@ function nzSessionBody(e){
       </div>
     </div>
 
-    <div class="card">
+    <div class="card"${n?"":' style="display:none"'}>
       <div class="card-head">
         <p class="card-title">上下文窗口</p>
         <span class="muted">${A(V)} / ${A(I)} Token</span>
@@ -455,7 +531,7 @@ function nzSessionBody(e){
       </div>
       <div class="track" role="img" aria-label="请求内容构成">${_t}</div>
       <div class="kv" style="margin-top:10px">${Lt}</div>
-      <div class="muted" style="margin-top:10px">${n?"请求内容为全会话累计实测（输入含缓存、输出）；未步走势见「调用明细」":"按会话累计估算的消息类别构成，未扣除运行时对上下文的裁剪与摘要"}；上方输入/输出取最后一步，切换参考窗口见「控制中心」。</div>
+      <div class="muted" style="margin-top:10px">${n?`请求内容为${am?`当前模型「${F(am)}」`:"全会话"}累计实测（输入含缓存、输出）；未步走势见「调用明细」`:"按会话累计估算的消息类别构成，未扣除运行时对上下文的裁剪与摘要"}；上方输入/输出取${am?"所选模型":""}最后一步，切换参考窗口见「控制中心」。</div>
     </div>
 
     <div class="card">
@@ -512,7 +588,7 @@ function az(e){
 function sz(e){if(e<=0)return 1;let n=Math.pow(10,Math.floor(Math.log10(e))),i=e/n;return(i<=1?1:i<=2?2:i<=5?5:10)*n}
 
 function cz(){
-  let e=_e.generatedAt||Date.now(),n=iz(),i=ob(R.range,e),o=n.filter(D=>kn(D)),t=n.filter(D=>!kn(D)),r=n.reduce((D,Z)=>D+Z.tokens.total,0),a=o.reduce((D,Z)=>D+Z.tokens.total,0),s=t.reduce((D,Z)=>D+Z.tokens.total,0),c=n.reduce((D,Z)=>D+Z.toolCalls,0),u=n.reduce((D,Z)=>D+Z.toolFails,0),l=n.reduce((D,Z)=>D+Z.steps,0),p=c?((c-u)/c*100).toFixed(1)+"%":"—",f=o.reduce((D,Z)=>D+(Z.tokens.input||0),0),m=o.reduce((D,Z)=>D+(Z.tokens.cacheRead||0),0),g=f+m>0?m/(f+m):null,$=R.range==="all"?n.length?Qi(Math.min(...n.map(D=>D.lastActive))):Qi(e):i,k=Qi(e),I=[],S=new Map;
+  let e=_e.generatedAt||Date.now(),n=iz().filter(D=>kn(D)),i=ob(R.range,e),o=n.filter(D=>kn(D)),t=n.filter(D=>!kn(D)),r=n.reduce((D,Z)=>D+Z.tokens.total,0),a=o.reduce((D,Z)=>D+Z.tokens.total,0),s=t.reduce((D,Z)=>D+Z.tokens.total,0),c=n.reduce((D,Z)=>D+Z.toolCalls,0),u=n.reduce((D,Z)=>D+Z.toolFails,0),l=n.reduce((D,Z)=>D+Z.steps,0),p=c?((c-u)/c*100).toFixed(1)+"%":"—",f=o.reduce((D,Z)=>D+(Z.tokens.input||0),0),m=o.reduce((D,Z)=>D+(Z.tokens.cacheRead||0),0),g=f+m>0?m/(f+m):null,$=R.range==="all"?n.length?Qi(Math.min(...n.map(D=>D.lastActive))):Qi(e):i,k=Qi(e),I=[],S=new Map;
   for(let D of n){let Z=Gi(D.lastActive);S.set(Z,(S.get(Z)||0)+D.tokens.total)}
   for(let D=$;D<=k;D+=gr){let Z=Gi(D);I.push({label:Z,tick:Wi(D),value:S.get(Z)||0})}
   let P=I.filter(D=>D.value>0),C=R.range==="all"?P.slice(-14):I,K=R.range==="all"?`全部记录 · ${at(Math.min(...n.map(D=>D.lastActive)),!1)} ~ ${at(e,!1)}`:`${Wi($)} ~ ${Wi(e)}`,V="";
@@ -544,10 +620,12 @@ function cz(){
         </div>`).join(""):'<div class="empty">所选范围内没有识别到技能读取</div>'
   }
   let ae=uz(e),We=o.reduce((D,Z)=>D+(Z.genOut||0),0),yt=o.reduce((D,Z)=>D+(Z.genMs||0),0),tt=yt>0&&We>0?We/(yt/1e3):null,_t=new Map,Lt=0;
-  for(let D of n)if(D.tokensReal&&D.models&&D.models.length)for(let Z of D.models){let pe=_t.get(Z.name)||{name:Z.name,sessions:0,total:0,input:0,output:0,cacheRead:0};pe.sessions+=1;pe.total+=Z.total||0;pe.input+=Z.input||0;pe.output+=Z.output||0;pe.cacheRead+=Z.cacheRead||0;_t.set(Z.name,pe)}else Lt+=1;
-  let st=[..._t.values()].sort((D,Z)=>Z.total-D.total),cc=st.reduce((D,Z)=>D+Z.total,0)||1,uc=st.length?`<div class="table-scroll"><table>
-        <thead><tr><th>模型</th><th class="num">会话</th><th class="num">Token 合计</th><th class="num">输入</th><th class="num">输出</th><th class="num">缓存读取</th><th class="num">占比</th></tr></thead>
-        <tbody>${st.map(D=>`<tr><td><b>${F(D.name)}</b></td><td class="num">${A(D.sessions)}</td><td class="num">${ce(D.total)}</td><td class="num">${ce(D.input)}</td><td class="num">${ce(D.output)}</td><td class="num">${ce(D.cacheRead)}</td><td class="num">${(D.total/cc*100).toFixed(1)}%</td></tr>`).join("")}</tbody>
+  for(let D of n)if(D.tokensReal&&D.models&&D.models.length)for(let Z of D.models){let pe=_t.get(Z.name)||{name:Z.name,sessions:0,total:0,input:0,output:0,cacheRead:0,genOut:0,genMs:0};let tm=Z.genMs===void 0&&D.stepsArr?speedOfSteps(D.stepsArr.filter(st=>stepModelName(D,st)===Z.name)):{genOut:Z.genOut||0,genMs:Z.genMs||0};pe.sessions+=1;pe.total+=Z.total||0;pe.input+=Z.input||0;pe.output+=Z.output||0;pe.cacheRead+=Z.cacheRead||0;pe.genOut+=tm.genOut;pe.genMs+=tm.genMs;_t.set(Z.name,pe)}else Lt+=1;
+  let st=[..._t.values()].sort((D,Z)=>Z.total-D.total),cc=st.reduce((D,Z)=>D+Z.total,0)||1;
+  for(let D of st)D.avgSpeed=D.genMs>0&&D.genOut>0?D.genOut/(D.genMs/1e3):null;
+  let uc=st.length?`<div class="table-scroll"><table>
+        <thead><tr><th>模型</th><th class="num">会话</th><th class="num">Token 合计</th><th class="num">输入</th><th class="num">输出</th><th class="num">缓存读取</th><th class="num">平均输出吞吐</th><th class="num">占比</th></tr></thead>
+        <tbody>${st.map(D=>`<tr><td><b>${F(D.name)}</b></td><td class="num">${A(D.sessions)}</td><td class="num">${ce(D.total)}</td><td class="num">${ce(D.input)}</td><td class="num">${ce(D.output)}</td><td class="num">${ce(D.cacheRead)}</td><td class="num">${D.avgSpeed===null?"—":D.avgSpeed.toFixed(1)+" tok/s"}</td><td class="num">${(D.total/cc*100).toFixed(1)}%</td></tr>`).join("")}</tbody>
       </table></div>${Lt?`<div class="muted" style="margin-top:8px">另有 ${A(Lt)} 个会话未记录模型（豆包工作等估算来源的日志不含模型字段）</div>`:""}`:'<div class="empty">所选范围内的会话日志均未记录模型字段（豆包工作轨迹不含模型信息）</div>';
   return`
   <div class="stack">
@@ -563,7 +641,7 @@ function cz(){
     <div class="grid cols-4">
       <div class="card"><p class="stat-label">Token 合计</p><div class="stat-value">${ce(r)}</div><div class="stat-sub">实测 ${ce(a)} · 估算 ${ce(s)}</div></div>
       <div class="card"><p class="stat-label">缓存命中率${o.length?"（实测）":""}</p><div class="stat-value ${g===null?"":"ok"}">${g===null?"—":rb(g)}</div><div class="stat-sub">${g===null?"所选来源无缓存计量":`缓存读取 ${ce(m)} / 输入 ${ce(f+m)}`}</div></div>
-      <div class="card"><p class="stat-label">平均生成速度${o.length?"（实测）":""}</p><div class="stat-value ${tt===null?"":"ok"}">${tt===null?"—":tt.toFixed(1)+" tok/s"}</div><div class="stat-sub">${tt===null?"所选会话缺少逐条时间戳或 token":`输出 ${ce(We)} ÷ 生成耗时 ${(yt/1e3).toFixed(0)} 秒`}</div></div>
+      <div class="card"><p class="stat-label">平均输出吞吐${o.length?"（实测）":""}</p><div class="stat-value ${tt===null?"":"ok"}">${tt===null?"—":tt.toFixed(1)+" tok/s"}</div><div class="stat-sub">${tt===null?"所选会话缺少逐条时间戳或 token":`输出 ${ce(We)}（含思考）÷ 总耗时 ${(yt/1e3).toFixed(0)} 秒`}</div></div>
       <div class="card"><p class="stat-label">工具调用成功率</p><div class="stat-value ok">${p}</div><div class="stat-sub">失败 ${A(u)} / 调用 ${A(c)}</div></div>
       <div class="card"><p class="stat-label">会话数</p><div class="stat-value">${A(n.length)}</div><div class="stat-sub">步数 ${A(l)} · 共采集 ${A(Le.length)} 个</div></div>
     </div>
@@ -576,7 +654,7 @@ function cz(){
       ${oz(C)}
     </div>
 
-    <div class="card">
+    <div class="card"${real?"":' style="display:none"'}>
       <div class="card-head">
         <p class="card-title">模型消耗</p>
         <span class="muted">按官方 usage 逐步骤归属到模型 · Token 合计含缓存读取</span>
@@ -637,20 +715,23 @@ function ab(e){
     </tr>`),a=o.length>t?`<div class="muted" style="margin-top:8px">仅显示前 ${t} 条，共 ${A(e.toolCalls)} 条；可用搜索缩小范围。</div>`:"",s=e.callsTruncated&&!n?`<div class="muted" style="margin-top:8px">共 ${A(e.toolCalls)} 条调用，快照只保留前 ${A(i.length)} 条明细。</div>`:"";return r.length?`<div class="table-scroll"><table><thead><tr><th>工具名称</th><th>轮次</th><th class="num">返回字符</th><th class="num">耗时</th><th>状态</th></tr></thead><tbody>${r.join("")}</tbody></table></div>${a}${s}`:`<div class="empty">${n?"没有匹配的工具调用":"本会话没有工具调用"}</div>`}
 function pz(){
   let e=Sf();if(!e)return'<div class="card"><div class="empty">还没有采集到会话记录。</div></div>';
-  let n=kn(e),i=R.detailTab,o="";
+  let n=kn(e),i=R.detailTab,o="",am=activeModelOf(e),stepsM=am?(e.stepsArr||[]).filter(st=>stepModelName(e,st)===am):(e.stepsArr||[]),ev=am?{...e,stepsArr:stepsM,tools:toolsOfSteps(e,stepsM)}:e;
   if(i==="round"){
-    let t=lz(e),r=t.filter(m=>m.steps.length),a=r.length?r[r.length-1].idx:-1,s=t.map(m=>{
+    let t=lz(ev),r=t.filter(m=>m.steps.length),a=r.length?r[r.length-1].idx:-1,s=t.map(m=>{
       let g=m.steps.reduce((P,C)=>P+C.in,0),$=m.steps.reduce((P,C)=>P+C.out,0),k=m.steps.reduce((P,C)=>P+(C.tools?C.tools.split(",").filter(Boolean).length:0),0),I=m.steps.map(P=>{
-        let C=P.ms>0,K=C&&P.out>0?P.out/(P.ms/1e3):0,V=n&&P.in>0?P.c/P.in*100:null,ae=P.tools?`<br><span class="muted" style="font-size:11px">工具: ${F(P.tools)}</span>`:"";
+        let C=P.ms>0,K=C&&P.out>0?P.out/(P.ms/1e3):0,tokP=Math.max(0,(P.out||0)-(P.rt>0?P.rt:0)),Kd=P.decodeMs>=150&&tokP>0?tokP/(P.decodeMs/1e3):0,V=n&&P.in>0?P.c/P.in*100:null,ae=P.tools?`<br><span class="muted" style="font-size:11px">工具: ${F(P.tools)}</span>`:"",ttft=(P.firstTextMs>0?P.firstTextMs:(P.ttftMs>0?P.ttftMs:0)),think=P.thinkMs>0?P.thinkMs:0;
         return`<tr>
               <td>S${P.i}${ae}</td>
+              <td>${F(P.m||e.model||"—")}</td>
               <td class="num">${A(P.in)}</td>
               <td class="num">${A(P.out)}</td>
-              <td class="num">—</td>
+              <td class="num"${P.ttftMs>0?` title="首 token ${gwf(P.ttftMs)}"`:""}>${gwf(think)}</td>
+              <td class="num"${P.ttftMs>0?` title="首 token ${gwf(P.ttftMs)}"`:""}>${gwf(ttft)}</td>
               <td class="num">${K>0?K.toFixed(1):"—"}</td>
+              <td class="num"${P.decodeMs>0?` title="首字后耗时 ${sc(P.decodeMs)}${P.rt>0?` · 已扣思考 token ${A(P.rt)}`:""}"`:""}>${Kd>0?Kd.toFixed(1):"—"}</td>
               <td class="num">${V===null?"—":V.toFixed(1)+"%"}</td>
               <td class="num">${sc(P.ms)}</td>
-            </tr>`}).join(""),S=m.steps.length?`<div class="table-scroll"><table><thead><tr><th>步</th><th class="num">输入</th><th class="num">输出</th><th class="num">首字</th><th class="num">t/s</th><th class="num">缓存</th><th class="num">耗时</th></tr></thead><tbody>${I}</tbody></table></div>`:'<div class="empty">本轮没有主流程步骤</div>';
+            </tr>`}).join(""),S=m.steps.length?`<div class="table-scroll"><table><thead><tr><th>步</th><th>模型</th><th class="num">输入</th><th class="num">输出</th><th class="num">思考</th><th class="num">首字</th><th class="num">总 t/s</th><th class="num">纯解码 t/s</th><th class="num">缓存</th><th class="num">耗时</th></tr></thead><tbody>${I}</tbody></table></div>`:'<div class="empty">本轮没有主流程步骤</div>';
       return`<details class="round"${m.idx===a?" open":""}>
           <summary>
             <span class="rno">第 ${m.idx+1} 轮</span>
@@ -664,7 +745,7 @@ function pz(){
         <div class="track" style="height:10px;border-radius:5px">${m}</div>
         <div style="margin-top:8px;display:flex;flex-wrap:wrap">${g}</div>
       </div>`}
-    o=(l?'<div class="muted" style="margin-bottom:10px">耗时 = 该步生成耗时（模型），工具调用耗时来自调用/返回时间差；首字（TTFT）各来源日志均未记录，显示 “—”。</div>':'<div class="muted" style="margin-bottom:10px">该来源日志未记录时间戳，无法统计耗时、首字（TTFT）与生成速度；输入 / 输出为估算值。首字耗时各来源日志均未直接记录，统一显示 “—”。</div>')+p+s
+    o=(l?'<div class="muted" style="margin-bottom:10px">耗时 = 该步生成耗时（模型），工具调用耗时来自调用/返回时间差；思考 / 首字来自 DeepSeek Harness 流式事件，AgnesCode 事件与原生 timing，WorkBuddy 模型调用记录，小浣熊本地中继事件，其余来源日志未记录时显示 “—”。</div>':'<div class="muted" style="margin-bottom:10px">该来源日志未记录时间戳，无法统计耗时、首字（TTFT）与生成速度；输入 / 输出为估算值。</div>')+p+s
   }else if(i==="tool")o=`
       <div class="toolbar">
         <input type="search" id="toolSearch" data-act="search-tool" placeholder="搜索工具名称…" aria-label="搜索工具名称" value="${F(R.toolQuery)}" style="flex:1 1 220px">
@@ -672,7 +753,7 @@ function pz(){
       </div>
       <div class="card flat" id="toolTableWrap">${ab(e)}</div>`;
   else{
-    let t=e.stepsArr||[],r=t.map(p=>R.metric==="out"?p.out:p.in),a=r.length?Math.max(...r):0,s=e.tools.slice(0,12),c=s[0]?.count||1,u=s.length?s.map(p=>`<div class="bar-row">
+    let t=ev.stepsArr||[],r=t.map(p=>R.metric==="out"?p.out:p.in),a=r.length?Math.max(...r):0,s=ev.tools.slice(0,12),c=s[0]?.count||1,u=s.length?s.map(p=>`<div class="bar-row">
               <span class="name">${F(p.name)}</span>
               <span class="bar"><i style="width:${(p.count/c*100).toFixed(1)}%"></i></span>
               <span class="val">${A(p.count)} 次${p.fails?` · 失败 ${p.fails}`:""}</span>
@@ -703,6 +784,7 @@ function pz(){
   <div class="stack">
     <div class="toolbar" style="margin-bottom:0">${wf()}</div>
     ${ib()}
+    ${sessionModelChips(e)}
     <div class="toolbar" style="margin-bottom:0">
       <div class="chips" role="tablist" aria-label="调用明细视图">
         <button class="chip" role="tab" data-act="set-detail" data-v="round" aria-selected="${i==="round"}">按轮</button>
@@ -714,6 +796,27 @@ function pz(){
     </div>
     <div>${o}</div>
   </div>`}
+
+function gatewayCard(){
+  let gw=_e.gateway;if(!gw)return"";
+  let rs=gw.requests||[],sm=gw.summary||{},rows=rs.slice(-15).reverse().map(r=>`<tr>
+      <td>${F(at(r.ts))}</td>
+      <td>${F(r.model||"—")}</td>
+      <td class="num">${gwf(r.ttftMs)}</td>
+      <td class="num">${gwf(r.thinkMs)}</td>
+      <td class="num">${gwf(r.firstTextMs)}</td>
+      <td class="num">${gwf(r.decodeMs)}</td>
+      <td class="num">${gwf(r.durationMs)}</td>
+      <td class="num">${r.completionTokens!=null?A(r.completionTokens):"—"}</td>
+    </tr>`).join("");
+  return`<div class="card">
+      <div class="card-head"><p class="card-title">本地流式计时网关</p><span class="badge">${rs.length?`已记录 ${A(rs.length)} 次请求`:"尚无请求"}</span></div>
+      ${rs.length?`<div class="muted" style="margin-bottom:8px">平均：首 token ${gwf(sm.avgTtftMs)} · 思考 ${gwf(sm.avgThinkMs)} · 首字 ${gwf(sm.avgFirstTextMs)} · 纯解码 ${gwf(sm.avgDecodeMs)} · 总耗时 ${gwf(sm.avgDurationMs)}</div>
+      <div class="table-scroll"><table><thead><tr><th>时间</th><th>模型</th><th class="num">TTFT</th><th class="num">思考</th><th class="num">首字</th><th class="num">纯解码</th><th class="num">总耗时</th><th class="num">输出 tok</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      :`<div class="muted" style="margin-bottom:10px">网关尚未收到请求。点击下方按钮一键开启，再由弹窗确认；开启后把支持自定义 Base URL 的 Agent 指向 <code>http://127.0.0.1:7901/https://上游域名</code>（或把 HTTP(S)_PROXY 指向该端口）即可实测首 token、思考、首字与纯解码耗时；只记录耗时/模型/token 元数据，不落盘提示词与回复内容。</div><button class="subtle-link" data-gw-open type="button">一键开启计时网关</button>`}
+      <div class="muted" style="margin-top:8px">口径：TTFT=请求发出到首个 token（含思考 token）；首字=到首个非思考可见输出；思考=首个思考 token 到首个可见输出；纯解码=首个可见输出到响应结束。</div>
+    </div>`;
+}
 
 function mz(){
   let e=_e.stats||{},n=Ww.map(l=>`<option value="${l.value}"${R.windowSize===l.value?" selected":""}>${l.label}</option>`).join(""),i=vr(),o=i?bt.find(l=>l.id===_e.hostSource)||bt[0]:null,t=bt.map(l=>{
@@ -763,6 +866,7 @@ function mz(){
   <div class="stack">
     ${a}
     ${s}
+    ${gatewayCard()}
 
     <div class="card">
       <div class="card-head"><p class="card-title">估算口径（仅用于无 usage 的来源）</p></div>
@@ -800,12 +904,45 @@ function mz(){
 
 var hr=document.getElementById("view"),_f=document.getElementById("headSub"),fz=document.getElementById("footRight");
 
+var CARD_ORDER_KEY="usage-monitor-card-order-v1";
+function cardOrderStore(){try{let s=JSON.parse(localStorage.getItem(CARD_ORDER_KEY)||"{}");return s&&typeof s==="object"?s:{}}catch{return{}}}
+function saveCardOrderStore(s){try{localStorage.setItem(CARD_ORDER_KEY,JSON.stringify(s))}catch{}}
+function cardKeyOf(card){
+  let k=card.dataset.cardKey;
+  if(!k){let lb=card.querySelector(".stat-label");k=(lb?lb.textContent.trim().split(" · ")[0]:"").trim()||"card";card.dataset.cardKey=k}
+  return k;
+}
+function applyCardOrder(){
+  let store=cardOrderStore();
+  document.querySelectorAll("#view .grid").forEach(grid=>{
+    let cards=[...grid.children].filter(x=>x&&x.classList&&x.classList.contains("card"));
+    if(cards.length<2)return;
+    cards.forEach(c=>{cardKeyOf(c);c.setAttribute("draggable","true");c.classList.add("drag-card")});
+    let gk="tab:"+R.tab+"|"+cards.map(c=>c.dataset.cardKey).sort().join("|");
+    grid.dataset.dragGroup=gk;
+    let saved=store[gk];
+    if(Array.isArray(saved)&&saved.length){
+      let map=new Map(cards.map(c=>[c.dataset.cardKey,c]));
+      saved.forEach(k=>{let c=map.get(k);if(c){grid.appendChild(c);map.delete(k)}});
+    }
+  });
+}
+function persistGridOrder(grid){
+  if(!grid||!grid.dataset.dragGroup)return;
+  let store=cardOrderStore();
+  let keys=[...grid.children].filter(x=>x&&x.classList&&x.classList.contains("card")).map(c=>c.dataset.cardKey).filter(Boolean);
+  if(keys.length)store[grid.dataset.dragGroup]=keys;
+  saveCardOrderStore(store);
+}
+let _dragCard=null;
+
 function Sn(){
   document.querySelectorAll(".tab").forEach(n=>n.setAttribute("aria-selected",String(n.dataset.tab===R.tab)));
   let e="";
   R.tab==="overview"?e=nz():R.tab==="stats"?e=cz():R.tab==="detail"?e=pz():e=mz();
   hr.innerHTML=e;
   hr.setAttribute("aria-label",document.querySelector(`.tab[data-tab="${R.tab}"]`)?.textContent.trim()||"");
+  applyCardOrder();
   if(R.connected)sb();
 }
 
@@ -813,8 +950,8 @@ function sb(){
   if(!R.connected)return;
   let list=R.source==="all"?Le:Yi(),a=agg(list),active=bt.filter(x=>x.sessions>0).length;
   let label=vr()?kf(_e.hostSource):R.source==="all"?`${active} 个 Agent`:`${kf(R.source)}${R.sessionId?"":""}`;
-  let tok=a.realSessions&&a.estSessions?`实测 ${ce(a.realTotal)} + 估算 ${ce(a.estTotal)} Token`:a.realSessions?`实测 Token ${ce(a.realTotal)}`:`估算 Token ${ce(a.estTotal)}`;
-  _f.textContent=`${label} · ${A(list.length)} 个会话 · ${tok} · 数据截至 ${at(_e.generatedAt)}`;
+  let tok=a.realSessions?`实测 Token ${ce(a.realTotal)}`:"";
+  _f.textContent=`${label} · ${A(list.length)} 个会话${tok?" · "+tok:""} · 数据截至 ${at(_e.generatedAt)}`;
   fz.textContent=`${tz()?"每 30 秒自动刷新 · ":""}更新于 ${at(_e.generatedAt)}`;
 }
 
@@ -830,8 +967,9 @@ hr.addEventListener("click",e=>{
   else if(i==="set-rank")R.rank=o;
   else if(i==="set-detail")R.detailTab=o;
   else if(i==="set-metric")R.metric=o;
-  else if(i==="set-source"||i==="open-agent"){R.source=o;R.sessionId="";R.toolQuery=""}
-  else if(i==="open-session"){R.source=o||R.source;R.sessionId=n.dataset.sid||"";R.toolQuery="";if(R.tab!=="overview"&&R.tab!=="detail")R.tab="overview"}
+  else if(i==="set-model")R.model=o||"";
+  else if(i==="set-source"||i==="open-agent"){R.source=o;R.sessionId="";R.model="";R.toolQuery=""}
+  else if(i==="open-session"){R.source=o||R.source;R.sessionId=n.dataset.sid||"";R.model="";R.toolQuery="";if(R.tab!=="overview"&&R.tab!=="detail")R.tab="overview"}
   else if(i==="goto-summary"){R.tab="detail";R.detailTab="summary"}
   else return;
   Sn();
@@ -839,13 +977,39 @@ hr.addEventListener("click",e=>{
 
 hr.addEventListener("change",e=>{
   let n=e.target;if(!n.dataset||!n.dataset.act)return;
-  if(n.dataset.act==="pick-session"){R.sessionId=n.value;R.toolQuery="";Sn()}
+  if(n.dataset.act==="pick-session"){R.sessionId=n.value;R.model="";R.toolQuery="";Sn()}
   else if(n.dataset.act==="set-window"){R.windowSize=Number(n.value)||256e3;Sn()}
 });
 
 hr.addEventListener("input",e=>{
   let n=e.target;if(!n.dataset||n.dataset.act!=="search-tool")return;R.toolQuery=n.value;
   let i=Sf(),o=document.getElementById("toolTableWrap");i&&o&&(o.innerHTML=ab(i));
+});
+
+hr.addEventListener("dragstart",e=>{
+  let c=e.target.closest&&e.target.closest("#view .grid > .card[draggable='true']");
+  if(!c)return;
+  _dragCard=c;c.classList.add("dnd-dragging");
+  try{e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain",c.dataset.cardKey||"card")}catch{}
+});
+hr.addEventListener("dragover",e=>{
+  if(!_dragCard)return;
+  let grid=_dragCard.parentElement;if(!grid)return;
+  let over=e.target.closest&&e.target.closest("#view .grid > .card");
+  if(!over||over===_dragCard||over.parentElement!==grid){if(e.target===grid)e.preventDefault();return}
+  e.preventDefault();
+  let r=over.getBoundingClientRect(),cs=getComputedStyle(grid),cols=(cs.gridTemplateColumns||"").trim().split(/\s+/).filter(Boolean).length;
+  let after=cols>=2?(e.clientX>r.left+r.width/2):(e.clientY>r.top+r.height/2);
+  if(after)over.after(_dragCard);else over.before(_dragCard);
+});
+hr.addEventListener("drop",e=>{
+  if(!_dragCard)return;
+  e.preventDefault();persistGridOrder(_dragCard.parentElement);
+});
+hr.addEventListener("dragend",()=>{
+  if(!_dragCard)return;
+  let c=_dragCard,grid=c.parentElement;
+  c.classList.remove("dnd-dragging");_dragCard=null;persistGridOrder(grid);
 });
 
 function gz(){

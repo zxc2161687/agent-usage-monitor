@@ -96,6 +96,13 @@
   .stat-value.neutral { color: var(--text); }
   .stat-value.ok { color: var(--ok); }
   .stat-value.danger { color: var(--danger); }
+  .stat-value.tone-fast { color: var(--accent); }
+  .stat-value.tone-normal { color: var(--ok); }
+  .stat-value.tone-slow { color: var(--warn); }
+  .grid > .card[draggable="true"] { cursor: grab; }
+  .grid > .card[draggable="true"]:active { cursor: grabbing; }
+  .card.dnd-dragging { opacity: .45; }
+  .stat-value.tone-very-slow { color: var(--danger); }
   .stat-sub { color: var(--text-3); font-size: 12px; line-height: 18px; margin-top: 2px; }
 
   /* 工具条 */
@@ -201,6 +208,39 @@
   .foot { margin-top: 24px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; color: var(--text-3); font-size: 12px; }
   .section-title { font-size: 16px; line-height: 32px; font-weight: 500; margin: 0 0 4px; }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+  /* 计时网关按钮与弹窗 */
+  .head-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .gw-btn { appearance: none; border: 1px solid transparent; cursor: pointer; font: inherit; font-size: 12px; font-weight: 500; }
+  .gw-btn:hover { filter: brightness(0.97); }
+  .gw-btn.running { background: rgba(52, 199, 89, 0.16); color: #1E9E4A; }
+  .gw-btn.busy { opacity: 0.65; cursor: wait; }
+  .modal-mask { position: fixed; inset: 0; z-index: 9999; background: rgba(0, 0, 0, 0.38); display: flex; align-items: center; justify-content: center; padding: 20px; }
+  .modal-mask[hidden] { display: none; }
+  .modal { width: min(560px, 100%); max-height: 86vh; overflow: auto; background: var(--card); color: var(--text); border: 1px solid var(--line-2); border-radius: 16px; padding: 20px 22px; box-shadow: 0 18px 48px rgba(0, 0, 0, 0.24); }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+  .modal-head h3 { margin: 0; font-size: 16px; font-weight: 600; }
+  .modal-x { appearance: none; border: 0; background: transparent; color: var(--text-2); font-size: 22px; line-height: 1; cursor: pointer; padding: 2px 6px; border-radius: 6px; }
+  .modal-x:hover { background: var(--chip); color: var(--text); }
+  .modal-body { color: var(--text-2); font-size: 13px; line-height: 1.7; }
+  .modal-body ul { margin: 6px 0 12px; padding-left: 20px; }
+  .modal-body code { white-space: normal; }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; margin-top: 18px; }
+  .btn { appearance: none; border: 1px solid var(--line-2); background: var(--card); color: var(--text); font: inherit; font-size: 13px; padding: 7px 14px; border-radius: 10px; cursor: pointer; }
+  .btn:hover { background: var(--card-2); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn.primary:hover { filter: brightness(0.95); }
+  .btn.danger { color: var(--danger); border-color: rgba(255, 59, 48, 0.35); }
+  .btn:disabled { opacity: 0.55; cursor: wait; }
+  .gw-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 6px 0; }
+  .gw-code { flex: 1 1 260px; font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; background: var(--chip); border-radius: 8px; padding: 7px 10px; word-break: break-all; color: var(--text); }
+  .gw-copy { appearance: none; border: 0; background: transparent; color: var(--accent); font: inherit; font-size: 12px; cursor: pointer; padding: 4px 2px; }
+  .gw-copy:hover { text-decoration: underline; }
+  .gw-status { display: inline-flex; align-items: center; gap: 6px; color: var(--ok); font-weight: 500; }
+  .gw-status.off { color: var(--text-3); }
+  .gw-note { background: var(--card-2); border-radius: 10px; padding: 10px 12px; margin: 10px 0; color: var(--text-2); font-size: 12px; line-height: 1.65; }
+  .gw-msg { margin-top: 10px; color: var(--accent); font-size: 12px; }
+  .gw-msg.err { color: var(--danger); }
 </style>
 </head>
 <body>
@@ -210,7 +250,10 @@
         <h1>用量监控</h1>
         <div class="sub" id="headSub">正在连接工作台…</div>
       </div>
-      <span class="badge" id="modeBadge" hidden>多源 · 本机只读</span>
+      <div class="head-actions">
+        <button class="badge gw-btn" id="gwBtn" type="button" title="本地流式计时网关">⏱ 计时网关 · 检测中…</button>
+        <span class="badge" id="modeBadge" hidden>多源 · 本机只读</span>
+      </div>
     </header>
     <nav class="tabs" id="tabs" role="tablist" aria-label="用量监控视图">
       <button class="tab" role="tab" data-tab="overview" aria-selected="true">
@@ -236,6 +279,96 @@
       <span id="footRight"></span>
     </footer>
   </div>
-  <script src="./home.js?v=20261228a"></script>
+  <div style="display:none" id="gwHook"></div>
+  <div class="modal-mask" id="gwModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="gwTitle">
+      <div class="modal-head">
+        <h3 id="gwTitle">本地流式计时网关</h3>
+        <button class="modal-x" type="button" data-gw-act="close" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-body" id="gwBody"></div>
+      <div class="modal-actions" id="gwActions"></div>
+    </div>
+  </div>
+  <script src="./home.js?v=20261230d"></script>
+  <script>
+(function(){
+  var btn=document.getElementById("gwBtn"),mask=document.getElementById("gwModal"),title=document.getElementById("gwTitle"),body=document.getElementById("gwBody"),actions=document.getElementById("gwActions");
+  if(!btn||!mask)return;
+  var state={running:false,port:7901},busy=false,msg="",msgErr=false;
+  function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,function(c){return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]})}
+  async function api(path,method){
+    var r=await fetch("./api/gateway/"+path,{method:method||"GET",cache:"no-store"});
+    var j={};try{j=await r.json()}catch(e){}
+    if(!r.ok)throw new Error(j.error||("HTTP "+r.status));
+    return j;
+  }
+  function setBtn(){
+    btn.classList.toggle("running",!!state.running);
+    btn.classList.toggle("busy",!!busy);
+    btn.textContent=state.running?"⏱ 计时网关 · 运行中":"⏱ 计时网关 · 未开启";
+  }
+  function render(){
+    setBtn();
+    if(!mask.hidden){
+      if(!state.running){
+        title.textContent="开启本地流式计时网关？";
+        body.innerHTML='<div>它会在本机 <code>127.0.0.1:7901</code> 启动一个本地代理，用来实测每次请求的 <b>TTFT / 思考耗时 / 首字耗时 / 纯解码耗时</b>。</div>'+
+          '<ul><li>只记录耗时、模型、token 用量等元数据，<b>不保存提示词和回复内容</b>，也不上传任何数据。</li>'+
+          '<li>开启后还需把要监测的 Agent 的 Base URL 指向本网关，下一步会给出可直接复制的地址。</li>'+
+          '<li>DeepSeek Harness、AgnesCode 已走原生日志解析，不开启网关也能看到首字/思考耗时。</li></ul>'+
+          (msg?'<div class="gw-msg'+(msgErr?' err':'')+'">'+esc(msg)+'</div>':'');
+        actions.innerHTML='<button class="btn" type="button" data-gw-act="close"'+(busy?" disabled":"")+'>暂不开启</button>'+
+          '<button class="btn primary" type="button" data-gw-act="start"'+(busy?" disabled":"")+'>'+(busy?"正在启动…":"确认开启")+'</button>';
+      }else{
+        title.textContent="本地流式计时网关 · 运行中";
+        var pr=state.proxy||{},pOn=!!pr.pointsToGateway,pDesc=pOn?'已接管系统代理':pr.enabled?'当前系统代理已开启（'+esc(pr.proxyServer||'未知')+'）':'当前系统代理未开启';
+        body.innerHTML='<div class="gw-status">● 运行中 <span class="muted" style="font-weight:400">端口 '+state.port+(state.pid?" · PID "+state.pid:"")+'</span></div>'+
+          '<div style="margin-top:14px"><b style="color:var(--text)">方式 B · 一键接管系统代理（小白推荐）</b>'+
+          '<div class="gw-line" style="margin-top:6px"><span class="gw-status'+(pOn?'':' off')+'">'+(pOn?'● ':'○ ')+pDesc+'</span></div>'+
+          '<div class="gw-line"><button class="btn primary" type="button" data-gw-act="enable-b"'+(busy?" disabled":"")+'>'+(pOn?"重新配置方式 B":"一键配置方式 B")+'</button>'+
+          (pOn||pr.backupExists?'<button class="btn" type="button" data-gw-act="restore-proxy"'+(busy?" disabled":"")+'>恢复原系统代理</button>':'')+'</div>'+
+          '<div class="muted" style="margin-top:4px">一键配置 = 自动信任证书 + 接管系统代理（仅对 LLM/豆包等目标域名计时，其他网站透传不记录）；之后正常使用要监测的 App 即可。停止网关或关闭监控时会自动恢复原代理。</div></div>'+
+          '<div style="margin-top:14px"><b style="color:var(--text)">方式 A · 单个 Agent 改 Base URL（不用系统代理）</b><div class="muted" style="margin:4px 0 6px">适合支持自定义接口地址的 Agent，把 Base URL 换成下面地址：</div>'+
+          '<div class="gw-line"><span class="gw-code">http://127.0.0.1:7901/https://api.deepseek.com</span><button class="gw-copy" type="button" data-gw-copy="http://127.0.0.1:7901/https://api.deepseek.com">复制</button></div>'+
+          '<div class="gw-line"><span class="gw-code">http://127.0.0.1:7901/https://api.openai.com</span><button class="gw-copy" type="button" data-gw-copy="http://127.0.0.1:7901/https://api.openai.com">复制</button></div>'+
+          '<div class="gw-line"><span class="gw-code">http://127.0.0.1:7901/https://&lt;上游域名&gt;</span><button class="gw-copy" type="button" data-gw-copy="http://127.0.0.1:7901/https://">复制前缀</button></div></div>'+
+          (msg?'<div class="gw-msg'+(msgErr?' err':'')+'">'+esc(msg)+'</div>':'');
+        actions.innerHTML='<button class="btn" type="button" data-gw-act="trust"'+(busy?" disabled":"")+'>仅信任证书</button>'+
+          '<button class="btn" type="button" data-gw-act="refresh"'+(busy?" disabled":"")+'>刷新状态</button>'+
+          '<button class="btn danger" type="button" data-gw-act="stop"'+(busy?" disabled":"")+'>'+(busy?"处理中…":"停止网关")+'</button>'+
+          '<button class="btn primary" type="button" data-gw-act="close"'+(busy?" disabled":"")+'>关闭</button>';
+      }
+    }
+  }
+  async function refresh(showErr){
+    try{state=await api("status")}catch(e){state={running:false,port:7901};if(showErr){msg="无法连接本地服务："+e.message;msgErr=true}}
+    if(!mask.hidden&&!busy)render();else setBtn();
+  }
+  function open(){
+    msg="";msgErr=false;
+    refresh(true).then(function(){mask.hidden=false;render()});
+  }
+  btn.addEventListener("click",open);
+  document.addEventListener("click",function(e){var t=e.target.closest&&e.target.closest("[data-gw-open]");if(t){e.preventDefault();open()}});
+  mask.addEventListener("click",async function(e){
+    if(e.target===mask){if(!busy)mask.hidden=true;return}
+    var cp=e.target.closest&&e.target.closest("[data-gw-copy]");
+    if(cp){var txt=cp.getAttribute("data-gw-copy");try{await navigator.clipboard.writeText(txt)}catch(err){var ta=document.createElement("textarea");ta.value=txt;document.body.appendChild(ta);ta.select();try{document.execCommand("copy")}catch(x){}ta.remove()}var old=cp.textContent;cp.textContent="已复制";setTimeout(function(){cp.textContent=old},1200);return}
+    var b=e.target.closest&&e.target.closest("[data-gw-act]");if(!b||busy)return;
+    var act=b.getAttribute("data-gw-act");
+    if(act==="close"){mask.hidden=true;return}
+    busy=true;msgErr=false;
+    if(act==="start"){msg="正在启动网关…";render();try{await api("start","POST");state=await api("status");msg="网关已启动，可复制下方地址到 Agent 使用。";if(!state.running){msg="启动失败：网关未响应";msgErr=true}}catch(err){msg="启动失败："+err.message;msgErr=true}}
+    else if(act==="stop"){msg="正在停止网关…";render();try{await api("stop","POST");await refresh(false);msg="网关已停止。";if(state.running){msg="停止失败：进程仍在运行";msgErr=true}}catch(err){msg="停止失败："+err.message;msgErr=true}}
+    else if(act==="trust"){msg="正在打开 Windows 证书信任确认弹窗，请在弹出的安全警告里点「是」…";render();try{await api("trust-ca","POST");msg="网关证书已加入当前用户信任列表。";msgErr=false}catch(err){msg="信任证书失败："+err.message;msgErr=true}}
+    else if(act==="enable-b"){msg="第 1 步：正在打开证书信任确认，请在 Windows 安全警告里点「是」…";render();try{await api("trust-ca","POST");msg="第 2 步：正在接管系统代理…";render();await api("proxy/enable","POST");await refresh(false);msg="已配置完成：证书已信任、系统代理已接管（仅对 LLM/豆包等目标域名计时，其他网站透传不影响）。现在正常使用要监测的 App，请求会出现在「控制中心 → 本地流式计时网关」里。";msgErr=!state.proxy||!state.proxy.pointsToGateway}catch(err){msg="配置方式 B 失败："+err.message;msgErr=true}}
+    else if(act==="restore-proxy"){msg="正在恢复原系统代理…";render();try{await api("proxy/restore","POST");await refresh(false);msg="已恢复原系统代理。"}catch(err){msg="恢复失败："+err.message;msgErr=true}}
+    else if(act==="refresh"){await refresh(false);msg="状态已刷新。";msgErr=false}
+    busy=false;render();refresh(false);
+  });
+  refresh(false);setInterval(function(){if(!busy)refresh(false)},3000);
+})();
+  </script>
 </body>
 </html>
